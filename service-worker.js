@@ -294,10 +294,15 @@ function headerMap(headers) {
   return map;
 }
 function headerInt(map, name) {
-  const v = map.get(name);
-  if (v === undefined) return null;
-  const n = Number.parseInt(v, 10);
-  return Number.isFinite(n) && n >= 0 ? n : null;
+  const raw = map.get(name);
+  if (raw === undefined) return null;
+  // Byte-count headers are decimal integers. parseInt() would silently accept
+  // malformed values such as "120bytes" or truncate "1.5" to 1, and Number()
+  // alone can lose precision for values above the safe-integer range.
+  const value = String(raw).trim();
+  if (!/^\d+$/.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 function isGuardianProxyUrl(url) {
@@ -319,18 +324,21 @@ function getProxyResponseStats(headers) {
   const savedHeader = headerInt(headers, "x-bh-bytes-saved") ??
     headerInt(headers, "x-bytes-saved");
 
-  let received = compressed;
+  // Prefer the proxy's explicit compressed size. If it is unavailable,
+  // use Content-Length when Chromium exposes it; only infer the received size
+  // from the original/saved pair when neither measured size is available.
+  // Chromium may withhold Content-Length without the "extraHeaders" option.
+  let received = compressed ?? headerInt(headers, "content-length");
   let known = received !== null;
   if (!known && original !== null && savedHeader !== null) {
     received = Math.max(0, original - Math.min(savedHeader, original));
     known = true;
   }
-  // Note: without "extraHeaders", Chromium may withhold Content-Length on
-  // responses; the proxy's x-bh-compressed-size header is authoritative.
-  if (!known) received = headerInt(headers, "content-length") ?? 0;
+  if (!known) received = 0;
 
   let saved = savedHeader;
   if (saved === null) saved = known && original !== null ? Math.max(0, original - received) : 0;
+  else if (original !== null) saved = Math.min(saved, Math.max(0, original - received));
   return { received, saved };
 }
 
@@ -1146,10 +1154,16 @@ const BREAKER_ALARM       = "bh-breaker-resume";
 const BREAKER_READ_RETRY_ALARM = "bh-breaker-read-retry";
 const RUNTIME_PUBLISH_RETRY_ALARM = "bh-runtime-publish-retry";
 let breakerFailures = [];
+// Invalidates asynchronous suspension reads when a newer cooldown opens.
+let breakerStateRevision = 0;
 // A failed session-storage write must still keep this worker's rules suspended
 // until the cooldown expires; the persisted value remains authoritative when
 // available, while this volatile floor covers the failed-write window.
 let breakerFallbackUntil = 0;
+// Serialize session writes and expiry removals so an older operation cannot
+// erase a newer cooldown. A later revision is persisted when the active
+// operation's callback settles.
+let breakerStorageInFlight = false;
 let breakerReadRetryDelay = 1000;
 
 function scheduleBreakerReadRetry() {
@@ -1161,6 +1175,40 @@ function scheduleBreakerReadRetry() {
   } catch {}
 }
 
+// Persist one deadline at a time. If another cooldown opens while a write is
+// pending, its newer revision is queued after this callback rather than racing
+// an older storage.set() to become the final stored value.
+function persistBreakerDeadline() {
+  if (breakerStorageInFlight || !breakerFallbackUntil) return;
+  const revision = breakerStateRevision;
+  const until = breakerFallbackUntil;
+  breakerStorageInFlight = true;
+  const finish = () => {
+    breakerStorageInFlight = false;
+    if (revision !== breakerStateRevision) persistBreakerDeadline();
+  };
+  try {
+    chrome.storage.session.set({ bhSuspendedUntil: until }, () => {
+      if (chrome.runtime?.lastError) {
+        // Do not let a stale/empty storage read re-enable redirects after a
+        // failed write. readSuspended() and the resume alarm honor this floor.
+        breakerFallbackUntil = Math.max(breakerFallbackUntil, until);
+      } else if (revision === breakerStateRevision && breakerFallbackUntil <= until) {
+        // A successful write can clear only the fallback it actually persisted;
+        // a newer cooldown must remain in memory until its own write completes.
+        breakerFallbackUntil = 0;
+      }
+      finish();
+      refreshRules();
+    });
+  } catch {
+    // A thrown write has the same fail-safe behavior as a callback error.
+    breakerFallbackUntil = Math.max(breakerFallbackUntil, until);
+    finish();
+    refreshRules();
+  }
+}
+
 // Runs for every proxied response: only allocate when a failure is recorded.
 function noteProxyResponse() { if (breakerFailures.length) breakerFailures = []; }
 function noteGlobalProxyFailure() {
@@ -1170,32 +1218,13 @@ function noteGlobalProxyFailure() {
   if (breakerFailures.length < BREAKER_THRESHOLD) return;
   breakerFailures = [];
   const until = now + BREAKER_COOLDOWN_MS;
+  breakerStateRevision++;
   // Establish the in-memory floor before yielding to storage. This closes the
   // window where another rule refresh could run before the async write settles.
   breakerFallbackUntil = Math.max(breakerFallbackUntil, until);
-  // Arm the resume alarm before the async write: storage can fail or invoke its
-  // callback synchronously in tests, but the cooldown must always be bounded.
-  scheduleBreakerResume(until + 50);
-  const persist = () => {
-    try {
-      chrome.storage.session.set({ bhSuspendedUntil: until }, () => {
-        if (chrome.runtime?.lastError) {
-          // Do not let a stale/empty storage read re-enable redirects after a
-          // failed write. readSuspended() and the resume alarm honor this floor.
-          breakerFallbackUntil = Math.max(breakerFallbackUntil, until);
-        } else if (breakerFallbackUntil <= until) {
-          // A successful write at this deadline supersedes an older fallback,
-          // but cannot clear a newer suspension opened while this write waited.
-          breakerFallbackUntil = 0;
-        }
-        refreshRules();
-      });
-    } catch {
-      breakerFallbackUntil = Math.max(breakerFallbackUntil, until);
-      refreshRules();
-    }
-  };
-  persist();
+  // Use the extended deadline for the alarm as well as session storage.
+  scheduleBreakerResume(breakerFallbackUntil + 50);
+  persistBreakerDeadline();
 }
 function scheduleBreakerResume(when) {
   try {
@@ -1204,10 +1233,14 @@ function scheduleBreakerResume(when) {
   } catch {}
 }
 function resumeBreakerIfExpired() {
+  const readRevision = breakerStateRevision;
   const retry = () => scheduleBreakerResume(Date.now() + 1000);
   try {
     chrome.storage.session.get({ bhSuspendedUntil: 0 }, data => {
       if (chrome.runtime?.lastError) { retry(); return; }
+      // A newer opening owns its own alarm and persistence operation. Never let
+      // this older read remove the session value it is currently writing.
+      if (readRevision !== breakerStateRevision) return;
       const storedUntil = Number(data?.bhSuspendedUntil) || 0;
       const until = Math.max(storedUntil, breakerFallbackUntil);
       if (!until) {
@@ -1230,12 +1263,25 @@ function resumeBreakerIfExpired() {
         refreshRules();
         return;
       }
+      // Do not race an expiry removal with a write whose callback is pending.
+      if (breakerStorageInFlight) { retry(); return; }
+      const removeRevision = breakerStateRevision;
+      breakerStorageInFlight = true;
+      const finish = () => {
+        breakerStorageInFlight = false;
+        if (removeRevision !== breakerStateRevision) persistBreakerDeadline();
+      };
       try {
         chrome.storage.session.remove("bhSuspendedUntil", () => {
-          if (chrome.runtime?.lastError) { retry(); return; }
+          const failed = !!chrome.runtime?.lastError;
+          finish();
+          if (failed) { retry(); return; }
           refreshRules();
         });
-      } catch { retry(); }
+      } catch {
+        finish();
+        retry();
+      }
     });
   } catch { retry(); }
 }
@@ -1251,6 +1297,8 @@ chrome.alarms?.onAlarm?.addListener(alarm => {
 });
 
 function readSuspended(cb) {
+  const readRevision = breakerStateRevision;
+  const stale = () => readRevision !== breakerStateRevision;
   const unavailable = () => {
     // An unreadable suspension must never be interpreted as an expired one:
     // keep proxying disabled for this refresh, then retry rule setup separately
@@ -1266,10 +1314,27 @@ function readSuspended(cb) {
         const cleared = chrome.alarms?.clear(BREAKER_READ_RETRY_ALARM);
         if (cleared && typeof cleared.catch === "function") cleared.catch(() => {});
       } catch {}
+      if (stale()) { cb(true); return; }
       const now = Date.now();
+      const storedUntil = Number(d?.bhSuspendedUntil) || 0;
       const fallbackUntil = breakerFallbackUntil;
       if (fallbackUntil && fallbackUntil <= now) breakerFallbackUntil = 0;
-      cb(Math.max(Number(d?.bhSuspendedUntil) || 0, fallbackUntil) > now);
+      const until = Math.max(storedUntil, fallbackUntil);
+      if (until > now) { cb(true); return; }
+
+      // A session-storage write can fail just before the worker is suspended.
+      // Its in-memory deadline is then lost on restart, but the one-shot resume
+      // alarm survives the worker lifetime. Consult it before treating a missing
+      // session key as an expired breaker; otherwise a settings event could
+      // re-enable redirects during the remaining cooldown window.
+      try {
+        if (typeof chrome.alarms?.get !== "function") { unavailable(); return; }
+        chrome.alarms.get(BREAKER_ALARM, alarm => {
+          if (chrome.runtime?.lastError) { unavailable(); return; }
+          if (stale()) { cb(true); return; }
+          cb((Number(alarm?.scheduledTime) || 0) > Date.now());
+        });
+      } catch { unavailable(); }
     });
   } catch { unavailable(); }
 }

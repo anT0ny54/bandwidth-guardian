@@ -5,6 +5,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTDIR="$ROOT_DIR/dist"
+GITHUB_OUTPUT_FILE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -13,8 +14,13 @@ while [[ $# -gt 0 ]]; do
       OUTDIR="$2"
       shift 2
       ;;
+    --github-output)
+      [[ $# -ge 2 ]] || { echo "ERROR: --github-output requires a file" >&2; exit 2; }
+      GITHUB_OUTPUT_FILE="$2"
+      shift 2
+      ;;
     *)
-      echo "Usage: bash build.sh [--out DIR]" >&2
+      echo "Usage: bash build.sh [--out DIR] [--github-output FILE]" >&2
       exit 2
       ;;
   esac
@@ -22,10 +28,22 @@ done
 
 OUTDIR="$(mkdir -p "$OUTDIR" && cd "$OUTDIR" && pwd)"
 
+# Read and validate the manifest version exactly once. The package filename,
+# embedded manifest and optional GitHub Actions output all use this value.
 VERSION="$(python3 - "$ROOT_DIR/manifest.json" <<'PY'
-import json, sys
+import json, re, sys
+
 with open(sys.argv[1], encoding='utf-8') as f:
-    print(json.load(f)['version'])
+    manifest = json.load(f)
+version = manifest.get('version')
+if not isinstance(version, str) or not re.fullmatch(
+    r"(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})", version
+):
+    raise SystemExit(f"ERROR: invalid extension version: {version!r}")
+parts = [int(part) for part in version.split('.')]
+if any(part > 65535 for part in parts) or not any(parts):
+    raise SystemExit(f"ERROR: invalid Chrome extension version: {version!r}")
+print(version)
 PY
 )"
 
@@ -50,15 +68,7 @@ for js in service-worker.js prehook.js content.js popup.js options.js defaults.j
 done
 rm -rf "$CHECK_TMP"
 
-# The manifest is the single source of truth for the extension version.
-# Do not hard-code a release version here: every manifest version must build.
-python3 - "$VERSION" <<'PYVERCHECK'
-import re, sys
-version = sys.argv[1]
-if not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", version):
-    raise SystemExit(f"ERROR: invalid extension version: {version!r}")
-PYVERCHECK
-
+# The manifest is the single source of truth; do not pin a release version.
 ZIPFILE="$OUTDIR/bandwidth-guardian-$VERSION.zip"
 SOURCE_DATE_EPOCH=1709856000
 
@@ -88,16 +98,16 @@ for item in "${INCLUDE[@]}"; do
   cp -R "$ROOT_DIR/$item" "$STAGING/"
 done
 
-python3 - "$STAGING/manifest.json" "${INCLUDE[@]}" <<'PY'
+python3 - "$STAGING/manifest.json" "$VERSION" "${INCLUDE[@]}" <<'PY'
 import json, os, sys
-manifest_path = sys.argv[1]
+manifest_path, expected_version = sys.argv[1:3]
 with open(manifest_path, encoding='utf-8') as f:
     manifest = json.load(f)
 assert manifest.get('manifest_version') == 3, 'Manifest V3 required'
-version = manifest.get('version')
-assert isinstance(version, str) and version, 'Manifest version missing'
+if manifest.get('version') != expected_version:
+    raise SystemExit('Manifest version changed while the package was being built')
 root = os.path.dirname(manifest_path)
-for item in sys.argv[2:]:
+for item in sys.argv[3:]:
     if not os.path.exists(os.path.join(root, item)):
         raise SystemExit(f'Missing staged item: {item}')
 
@@ -123,7 +133,7 @@ find "$STAGING" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 rm -f "$ZIPFILE"
 (
   cd "$STAGING"
-  find . -type f -print | sed 's#^\.\/##' | LC_ALL=C sort | zip -X -q "$ZIPFILE" -@
+  find . -type f -print | sed 's#^\.\/##' | LC_ALL=C sort | TZ=UTC zip -X -q "$ZIPFILE" -@
 )
 
 unzip -tq "$ZIPFILE" >/dev/null
@@ -137,5 +147,12 @@ if grep -q '^bandwidth-guardian-main/' <<< "$ZIP_ENTRIES"; then
   exit 1
 fi
 
+# The release workflow consumes this output instead of parsing manifest.json
+# independently. Emit it only after the ZIP and its manifest have been verified.
+if [[ -n "$GITHUB_OUTPUT_FILE" ]]; then
+  printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT_FILE"
+fi
+
 echo "Built: $ZIPFILE"
+echo "Version: $VERSION"
 echo "SHA256: $(sha256sum "$ZIPFILE" | awk '{print $1}')"

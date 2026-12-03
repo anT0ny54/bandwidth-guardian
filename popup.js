@@ -166,6 +166,15 @@ grayscaleEl.addEventListener("change", async () => {
   }
 });
 
+// Reload the active page after a setting change. Tab IDs are nullable, not
+// truthy/falsy: keep a valid ID of 0 rather than silently skipping the reload.
+async function reloadActiveTab() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id != null) await chrome.tabs.reload(tab.id);
+  } catch {}
+}
+
 // ── Quality presets ───────────────────────────────────────────────────────────
 
 presetBtns.forEach(btn => {
@@ -173,10 +182,7 @@ presetBtns.forEach(btn => {
     const quality = Number(btn.dataset.q);
     if (!await savePopupSetting("quality", quality)) return;
     applyUI(state);
-    try {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (tab?.id) await chrome.tabs.reload(tab.id);
-    } catch {}
+    await reloadActiveTab();
     window.close();
   });
 });
@@ -184,10 +190,7 @@ presetBtns.forEach(btn => {
 // ── Reload current tab ────────────────────────────────────────────────────────
 
 reloadBtn.addEventListener("click", async () => {
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab?.id) await chrome.tabs.reload(tab.id);
-  } catch {}
+  await reloadActiveTab();
   window.close();
 });
 

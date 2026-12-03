@@ -159,9 +159,14 @@ and the extension pages load it before their module scripts.
   storage write, so concurrent rule refreshes cannot treat an empty storage
   value as an expired breaker. If the write fails, the resume alarm rebuilds
   rules when the cooldown expires, including after a service-worker restart.
-  Alarm setup handles both synchronous API errors and rejected Promise results;
-  every rule refresh also checks the persisted and in-memory deadlines, so a
-  delayed alarm cannot reopen proxying before the cooldown expires.
+  Overlapping breaker openings serialize session writes and expiry removals: a new
+  cooldown waits for an in-flight removal, and the latest extended deadline is
+  persisted after the active storage operation settles. The resume alarm is always
+  scheduled against that same latest deadline. Alarm setup handles both
+  synchronous API errors and rejected Promise results.
+  Every rule refresh checks the persisted and in-memory deadlines; after a worker
+  restart, it also checks the pending resume alarm when the session key is absent,
+  so a settings event cannot re-enable proxying during the remaining cooldown.
   Only recognized Chromium transport, DNS and proxy-path errors count
   (for example `ERR_CONNECTION_REFUSED`, `ERR_CONNECTION_TIMED_OUT`,
   `ERR_PROXY_CONNECTION_FAILED`, `ERR_SOCKS_CONNECTION_FAILED` and
@@ -380,6 +385,10 @@ pages, static popup/settings selectors that resolve against their markup, and on
 The browser suite skips unless both `playwright-core` and a valid `CHROME_PATH`
 are available. A skipped suite means no real-browser checks ran; it is not a passing
 browser result. CI installs both prerequisites before running the browser suite.
+Each run uses an isolated temporary Chromium profile and removes it during teardown,
+including when the test assertions or browser/server shutdown fail. Popup quality
+presets and the Reload button share one active-tab reload path; it treats tab IDs as
+nullable values rather than truthy flags.
 The simulation suite also locks down the proxy-response boundary
 for missing `Content-Type` headers: unknown MIME types are not counted or
 retried solely because the header is absent.
@@ -412,9 +421,15 @@ retried solely because the header is absent.
 ## Stats
 
 Processed images, bytes processed and bytes saved are read from the proxy's
-response headers. Pending counters are briefly coalesced, then written to a
-small recovery journal (`statsPending`); the normal batch flush commits the
-totals and clears that journal in one storage write. A failed batch read or
+response headers. Numeric byte headers must be complete, non-negative safe
+integers; malformed or out-of-range values are ignored. Received bytes use the
+proxy's compressed-size header first, then `Content-Length` when available, and
+only infer a value from the original-size/saved-bytes pair when neither measured
+size is available. When the original-size header is available, reported savings
+are capped at original bytes minus received bytes. Pending counters are briefly
+coalesced, then written to a small recovery journal (`statsPending`); the normal
+batch flush commits the totals
+and clears that journal in one storage write. A failed batch read or
 commit restores the in-memory delta to the pending queue rather than dropping it.
 Failed journal writes are retried with capped exponential backoff. While a
 journal write or retry is pending, the normal flush waits without repeatedly
@@ -432,15 +447,37 @@ bash ./build.sh
 
 The build stages the shipped files, syntax-checks the JavaScript, validates the
 manifest (MV3, Chrome-only), normalizes packaged file modes, and writes a
-reproducible `bandwidth-guardian-<version>.zip`. `build.sh` is executable in POSIX
-checkouts, and the CI test/build jobs normalize its mode to `755` after
+reproducible `bandwidth-guardian-<version>.zip`. Entries are sorted and use a fixed
+timestamp with UTC ZIP time encoding, so the same source tree produces identical
+archive bytes regardless of the build machine's local time zone. `build.sh` is
+executable in POSIX checkouts, and the CI test/build jobs normalize its mode to `755` after
 checkout. Use `bash ./build.sh` when extracting a source archive that does not
 preserve Unix executable metadata.
 
-Releasing is handled by `.github/workflows/build.yml`. Every push to `main`
-builds the extension. If a release for the manifest version does not exist, the
-workflow creates it; if that release already exists, it replaces the release
-asset. Bump `manifest.json`'s version when publishing a distinct release.
+Releasing is handled by `.github/workflows/build.yml`. Pull requests targeting
+`main` run the same test and build jobs, but never publish a release. Pushes to
+`main` and manual workflow dispatches on `main` build the extension and publish
+the manifest version. A manual dispatch from another branch still runs the test
+and build jobs but cannot create or replace a release. If a release for the
+manifest version does not exist, the workflow creates it; if it already exists,
+it replaces the release asset.
+
+The package, Actions artifact and release asset names all use one validated
+version read from `manifest.json` by `build.sh`. In CI, the build script writes
+that same version to the step output only after the ZIP passes its integrity
+checks; the artifact upload and release jobs consume that output instead of
+parsing the manifest independently. This keeps the ZIP name, embedded manifest,
+Actions artifact and release tag in sync.
+
+To publish a new version, edit only the `version` field in `manifest.json` to a
+valid three-part version using ASCII decimal digits (for example, `0.2.9`),
+then push the change to `main`. Each component must be between `0` and `65535`,
+and the version cannot be `0.0.0`; these limits keep the package valid for
+Chrome and the Chrome Web Store. No workflow or ZIP filename needs a matching
+manual edit. Invalid versions fail the build before a release version is
+exported. Keep the current manifest version for maintenance-only changes, and
+bump it only when publishing
+a distinct release.
 
 The build workflow token is read-only by default for the test and build jobs;
 only the release job receives `contents: write` to publish the ZIP. This keeps
