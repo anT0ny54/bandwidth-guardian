@@ -70,6 +70,20 @@ test('real-browser suite overrides Playwright default that disables extensions',
     'browser teardown removes its temporary profile');
 });
 
+test('real-browser circuit-breaker recovery exercises the resume handler and waits for the DNR rule', () => {
+  const browserSuite = fs.readFileSync(path.join(ROOT, 'tests', 'browser', 'interception.browser.test.cjs'), 'utf8');
+  const breakerTest = browserSuite.match(/test\('circuit breaker:[\s\S]*?\n  \}\);/);
+  assert.ok(breakerTest, 'the circuit-breaker browser test exists');
+  assert.match(breakerTest[0], /resumeBreakerIfExpired\(\)/,
+    'recovery must execute the same handler used by the real alarm');
+  assert.match(breakerTest[0], /getDynamicRules\(\)/,
+    'recovery waits for the actual DNR redirect rule, not only published runtime state');
+  assert.match(breakerTest[0], /assert\.ok\(resumed,/,
+    'a timeout must fail the test instead of silently continuing');
+  assert.doesNotMatch(breakerTest[0], /storage\.session\.remove\('bhSuspendedUntil'/,
+    'manually deleting the session key must not bypass the still-scheduled alarm');
+});
+
 test('popup preset and reload actions share an active-tab helper that accepts ID zero', async () => {
   const reloaded = [];
   const helper = functionFrom(popupSource, 'reloadActiveTab', {
