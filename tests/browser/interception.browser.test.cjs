@@ -547,10 +547,33 @@ test.describe('Bandwidth Guardian in Chrome', { skip: SKIP }, () => {
     await page.waitForFunction(() => Array.from(document.images).every(i => i.complete && i.naturalWidth > 0));
     assert.equal(proxied('/img/down2/').length, 0, 'no attempts while open');
     await page.close();
-    // Cool-down elapsed (simulated: fire the breaker alarm's work directly).
+    // Simulate the real resume alarm after its deadline. Removing the session
+    // key alone is not sufficient: readSuspended() also consults the still-live
+    // alarm as a fail-safe when storage is unexpectedly empty.
     srv.state.proxyDown = false;
-    await sw.evaluate(() => new Promise(r => chrome.storage.session.remove('bhSuspendedUntil', () => { refreshRules(); r(); })));
-    await until(async () => { const r = (await sw.evaluate(() => chrome.storage.local.get('bhRuntime'))).bhRuntime; return r && !r.suspended && r.redirect; }, 5000);
+    await sw.evaluate(() => {
+      const originalNow = Date.now;
+      globalThis.__bhOriginalDateNow = originalNow;
+      // Advance only the service worker's clock so the real resume handler sees
+      // the stored deadline and alarm as expired without waiting 40 seconds.
+      Date.now = () => originalNow() + 60_000;
+      resumeBreakerIfExpired();
+    });
+    try {
+      const resumed = await until(async () => sw.evaluate(async () => {
+        const { bhRuntime } = await chrome.storage.local.get('bhRuntime');
+        const rules = await chrome.declarativeNetRequest.getDynamicRules();
+        return !!(bhRuntime && !bhRuntime.suspended && bhRuntime.redirect && rules.some(rule => rule.id === 10));
+      }), 5000);
+      assert.ok(resumed, 'breaker resume alarm clears suspension and reinstalls the DNR redirect');
+    } finally {
+      await sw.evaluate(() => {
+        if (globalThis.__bhOriginalDateNow) {
+          Date.now = globalThis.__bhOriginalDateNow;
+          delete globalThis.__bhOriginalDateNow;
+        }
+      });
+    }
     page = await ctx.newPage();
     await page.goto(`${PAGE}/many.html?n=3&tag=up`, { waitUntil: 'load' });
     await page.waitForFunction(() => Array.from(document.images).every(i => i.complete && i.naturalWidth > 0));
