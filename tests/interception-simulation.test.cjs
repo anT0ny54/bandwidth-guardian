@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
 
@@ -51,8 +52,10 @@ test('build script permission and README invocation support source archives', ()
     /^  test:[\s\S]*?^      - name: Checkout[\s\S]*?^      - name: Ensure build script is executable\n        run: chmod 755 \.\/build\.sh[\s\S]*?^      - name: Set up Node\.js/m,
     'the test job restores the executable bit after checkout');
   assert.match(workflow,
-    /^  build:[\s\S]*?^      - name: Checkout[\s\S]*?^      - name: Ensure build script is executable\n        run: chmod 755 \.\/build\.sh[\s\S]*?^      - name: Read manifest version/m,
-    'the build job restores the executable bit after checkout');
+    /^  build:[\s\S]*?^      - name: Checkout[\s\S]*?^      - name: Ensure build script is executable\n        run: chmod 755 \.\/build\.sh[\s\S]*?^      - name: Build extension\n        id: package/m,
+    'the build job restores the executable bit before the package step');
+  assert.match(workflow, /--github-output "\$GITHUB_OUTPUT"/,
+    'the package step exports the exact version that it built');
 });
 
 test('real-browser suite overrides Playwright default that disables extensions', () => {
@@ -61,6 +64,27 @@ test('real-browser suite overrides Playwright default that disables extensions',
     "the persistent context must remove Playwright's default extension-blocking switch");
   assert.match(browserSuite, /--disable-extensions-except=\$\{EXT\}/);
   assert.match(browserSuite, /--load-extension=\$\{EXT\}/);
+  assert.match(browserSuite, /profileDir = fs\.mkdtempSync/,
+    'the real-browser suite uses an isolated temporary profile');
+  assert.match(browserSuite, /fs\.rmSync\(profileDir, \{ recursive: true, force: true \}\)/,
+    'browser teardown removes its temporary profile');
+});
+
+test('popup preset and reload actions share an active-tab helper that accepts ID zero', async () => {
+  const reloaded = [];
+  const helper = functionFrom(popupSource, 'reloadActiveTab', {
+    chrome: { tabs: {
+      query: async () => [{ id: 0 }],
+      reload: async id => { reloaded.push(id); }
+    } }
+  });
+
+  await helper.fn();
+  assert.deepEqual(reloaded, [0], 'zero is a valid numeric tab ID');
+  assert.equal((popupSource.match(/await reloadActiveTab\(\);/g) || []).length, 2,
+    'both popup reload actions use the shared helper');
+  assert.doesNotMatch(popupSource, /if \(tab\?\.id\)/,
+    'popup actions do not use a truthiness check for tab IDs');
 });
 
 test('content settings storage reads surface callback errors and synchronous throws', () => {
@@ -3840,6 +3864,49 @@ test('service worker reads proxy stats headers case-insensitively from one pass'
   assert.deepEqual(run(undefined), { received: 0, saved: 0 });
 });
 
+test('proxy byte headers reject malformed or unsafe integers and cap savings at the source size', () => {
+  const sandbox = {};
+  vm.createContext(sandbox);
+  vm.runInContext([
+    extractFunction(serviceWorker, 'headerMap'),
+    extractFunction(serviceWorker, 'headerInt'),
+    extractFunction(serviceWorker, 'getProxyResponseStats')
+  ].join('\n') + '\nthis.stats = headers => getProxyResponseStats(headerMap(headers));', sandbox);
+  const run = headers => JSON.parse(JSON.stringify(sandbox.stats(headers)));
+
+  assert.deepEqual(run([
+    { name: 'x-bh-compressed-size', value: '120bytes' },
+    { name: 'content-length', value: '7' }
+  ]), { received: 7, saved: 0 }, 'partially numeric values are not accepted');
+  assert.deepEqual(run([
+    { name: 'x-bh-compressed-size', value: '1.5' },
+    { name: 'content-length', value: '8' }
+  ]), { received: 8, saved: 0 }, 'fractional byte counts are not truncated');
+  assert.deepEqual(run([
+    { name: 'x-bh-compressed-size', value: '9007199254740992' },
+    { name: 'content-length', value: '9' }
+  ]), { received: 9, saved: 0 }, 'unsafe integers fall back to a valid Content-Length');
+  assert.deepEqual(run([
+    { name: 'x-bh-compressed-size', value: '80' },
+    { name: 'x-bh-original-size', value: '100' },
+    { name: 'x-bh-bytes-saved', value: '90' }
+  ]), { received: 80, saved: 20 }, 'reported savings cannot exceed original minus received bytes');
+  assert.deepEqual(run([
+    { name: 'x-bh-original-size', value: '100' },
+    { name: 'x-bh-bytes-saved', value: '101' }
+  ]), { received: 0, saved: 100 }, 'savings cannot exceed the original image size');
+  assert.deepEqual(run([
+    { name: 'x-bh-original-size', value: '100' },
+    { name: 'x-bh-bytes-saved', value: '90' },
+    { name: 'content-length', value: '80' }
+  ]), { received: 80, saved: 20 }, 'measured Content-Length takes precedence over an inferred size');
+  assert.deepEqual(run([
+    { name: 'x-bh-original-size', value: '100' },
+    { name: 'x-bh-bytes-saved', value: '90' },
+    { name: 'content-length', value: '120' }
+  ]), { received: 120, saved: 0 }, 'received bytes above the original size cannot produce savings');
+});
+
 test('conflict detection matches DNR casing and srcset restore normalizes proxy host', () => {
   const grabConflict = source => {
     const m = /const CONFLICT_RE = \/([^/]+)\/([a-z]*);/.exec(source);
@@ -3961,7 +4028,7 @@ test('an HTTP error response resets earlier connection failures without opening 
     refreshRules() { refreshes++; }
   };
   vm.createContext(sandbox);
-  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\n${extractFunction(serviceWorker, 'noteProxyResponse')}\n${extractFunction(serviceWorker, 'scheduleBreakerResume')}\n${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}\n${extractFunction(serviceWorker, 'handleProxyCompleted')}\nthis.api = { fail: noteGlobalProxyFailure, completed: handleProxyCompleted };`, sandbox);
+  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\nlet breakerStateRevision = 0;\nlet breakerStorageInFlight = false;\n${extractFunction(serviceWorker, 'noteProxyResponse')}\n${extractFunction(serviceWorker, 'persistBreakerDeadline')}\n${extractFunction(serviceWorker, 'scheduleBreakerResume')}\n${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}\n${extractFunction(serviceWorker, 'handleProxyCompleted')}\nthis.api = { fail: noteGlobalProxyFailure, completed: handleProxyCompleted };`, sandbox);
 
   sandbox.api.fail();
   now += 1_000;
@@ -4082,7 +4149,7 @@ test('service worker opens the breaker after two failures inside 10 seconds and 
     refreshRules() { refreshes++; }
   };
   vm.createContext(sandbox);
-  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\n${extractFunction(serviceWorker, 'noteProxyResponse')}\n${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}\n${extractFunction(serviceWorker, 'scheduleBreakerResume')}\n${extractFunction(serviceWorker, 'resumeBreakerIfExpired')}\n${alarmListener}\nthis.api = { fail: noteGlobalProxyFailure, response: noteProxyResponse };`, sandbox);
+  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\nlet breakerStateRevision = 0;\nlet breakerStorageInFlight = false;\n${extractFunction(serviceWorker, 'noteProxyResponse')}\n${extractFunction(serviceWorker, 'persistBreakerDeadline')}\n${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}\n${extractFunction(serviceWorker, 'scheduleBreakerResume')}\n${extractFunction(serviceWorker, 'resumeBreakerIfExpired')}\n${alarmListener}\nthis.api = { fail: noteGlobalProxyFailure, response: noteProxyResponse };`, sandbox);
 
   sandbox.api.fail();
   assert.equal(Object.keys(stored).length, 0, 'one failure does not open the breaker');
@@ -4134,6 +4201,156 @@ test('service worker opens the breaker after two failures inside 10 seconds and 
   assert.equal(refreshes, 3, 'clearing suspension reinstalls the normal redirect rules');
 });
 
+test('overlapping breaker openings serialize storage writes and preserve the latest deadline', () => {
+  const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
+  const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
+  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart, 'breaker constants exist');
+  const constants = serviceWorker.slice(constantsStart, constantsEnd);
+  let now = 200_000;
+  const stored = {};
+  const writes = [];
+  const alarms = [];
+  let refreshes = 0;
+  const sandbox = {
+    Date: { now: () => now },
+    chrome: {
+      runtime: { lastError: null },
+      storage: { session: {
+        set(value, callback) { writes.push({ value: { ...value }, callback }); }
+      } },
+      alarms: { create(name, info) { alarms.push({ name, ...info }); } }
+    },
+    refreshRules() { refreshes++; }
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    ${constants}
+    let breakerFailures = [];
+    let breakerFallbackUntil = 0;
+    let breakerStateRevision = 0;
+    let breakerStorageInFlight = false;
+    ${extractFunction(serviceWorker, 'scheduleBreakerResume')}
+    ${extractFunction(serviceWorker, 'persistBreakerDeadline')}
+    ${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}
+    this.fail = noteGlobalProxyFailure;
+    this.deadline = () => breakerFallbackUntil;
+  `, sandbox);
+
+  sandbox.fail();
+  now += 1;
+  sandbox.fail();
+  const firstDeadline = now + 40_000;
+  assert.equal(writes.length, 1, 'the first open starts one session write');
+  assert.equal(writes[0].value.bhSuspendedUntil, firstDeadline);
+
+  // A second failure pair arrives before the first storage callback. Its later
+  // deadline must be queued, not written concurrently with the older value.
+  now += 30_000;
+  sandbox.fail();
+  now += 1;
+  sandbox.fail();
+  const latestDeadline = now + 40_000;
+  assert.ok(latestDeadline > firstDeadline);
+  assert.equal(sandbox.deadline(), latestDeadline, 'the in-memory floor moves to the newest deadline');
+  assert.equal(writes.length, 1, 'the second write waits for the first callback');
+  assert.deepEqual(alarms.at(-1), {
+    name: 'bh-breaker-resume', when: latestDeadline + 50
+  }, 'the resume alarm follows the extended deadline');
+
+  // storage.set commits before invoking its callback, as Chrome does. Settling
+  // the first write must enqueue the latest revision before rules can resume.
+  const firstWrite = writes[0];
+  Object.assign(stored, firstWrite.value);
+  firstWrite.callback();
+  assert.equal(stored.bhSuspendedUntil, firstDeadline);
+  assert.equal(writes.length, 2, 'the latest revision is persisted after the first callback');
+  assert.equal(writes[1].value.bhSuspendedUntil, latestDeadline);
+  assert.equal(sandbox.deadline(), latestDeadline, 'the older success cannot clear the newer in-memory floor');
+
+  const latestWrite = writes[1];
+  Object.assign(stored, latestWrite.value);
+  latestWrite.callback();
+  assert.equal(stored.bhSuspendedUntil, latestDeadline, 'the latest value is the final persisted deadline');
+  assert.equal(sandbox.deadline(), 0, 'the fallback floor clears only after the latest write succeeds');
+  assert.equal(refreshes, 2, 'each completed persistence transition refreshes the rules');
+});
+
+test('a new cooldown waits for an in-flight expiry removal before persisting its deadline', () => {
+  const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
+  const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
+  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart, 'breaker constants exist');
+  const constants = serviceWorker.slice(constantsStart, constantsEnd);
+  let now = 300_000;
+  const stored = { bhSuspendedUntil: 250_000 };
+  const alarms = [];
+  const writes = [];
+  let finishRemove = null;
+  let refreshes = 0;
+  const sandbox = {
+    Date: { now: () => now },
+    chrome: {
+      runtime: { lastError: null },
+      storage: { session: {
+        get(_defaults, callback) { callback({ bhSuspendedUntil: stored.bhSuspendedUntil || 0 }); },
+        remove(_key, callback) {
+          finishRemove = () => {
+            delete stored.bhSuspendedUntil;
+            callback();
+          };
+        },
+        set(value, callback) { writes.push({ value: { ...value }, callback }); }
+      } },
+      alarms: { create(name, info) { alarms.push({ name, ...info }); } }
+    },
+    refreshRules() { refreshes++; }
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    ${constants}
+    let breakerFailures = [];
+    let breakerFallbackUntil = 0;
+    let breakerStateRevision = 0;
+    let breakerStorageInFlight = false;
+    let breakerReadRetryDelay = 1000;
+    ${extractFunction(serviceWorker, 'scheduleBreakerResume')}
+    ${extractFunction(serviceWorker, 'persistBreakerDeadline')}
+    ${extractFunction(serviceWorker, 'scheduleBreakerReadRetry')}
+    ${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}
+    ${extractFunction(serviceWorker, 'resumeBreakerIfExpired')}
+    this.resume = resumeBreakerIfExpired;
+    this.fail = noteGlobalProxyFailure;
+    this.deadline = () => breakerFallbackUntil;
+  `, sandbox);
+
+  sandbox.resume();
+  assert.equal(typeof finishRemove, 'function', 'the expired session key removal is pending');
+  assert.equal(writes.length, 0, 'no new write starts while the removal owns storage');
+
+  sandbox.fail();
+  now += 1;
+  sandbox.fail();
+  const latestDeadline = now + 40_000;
+  assert.equal(sandbox.deadline(), latestDeadline, 'the new cooldown establishes its in-memory floor');
+  assert.equal(writes.length, 0, 'the new write waits until the older removal settles');
+  assert.deepEqual(alarms.at(-1), {
+    name: 'bh-breaker-resume', when: latestDeadline + 50
+  }, 'the resume alarm already follows the new cooldown');
+
+  // Chrome commits remove before invoking its callback. The callback must then
+  // enqueue the newer set, so the old removal cannot erase the new suspension.
+  finishRemove();
+  assert.equal(stored.bhSuspendedUntil, undefined, 'the expired key is removed first');
+  assert.equal(writes.length, 1, 'the newer deadline is persisted after removal completes');
+  assert.equal(writes[0].value.bhSuspendedUntil, latestDeadline);
+  assert.equal(sandbox.deadline(), latestDeadline, 'the in-memory floor survives the removal callback');
+
+  Object.assign(stored, writes[0].value);
+  writes[0].callback();
+  assert.equal(stored.bhSuspendedUntil, latestDeadline, 'the final stored value is the new deadline');
+  assert.equal(sandbox.deadline(), 0, 'the fallback clears only after the new deadline is persisted');
+  assert.equal(refreshes, 2, 'both storage transitions refresh rule state');
+});
+
 test('an unreadable breaker state disables proxying and retries rule refresh with backoff', () => {
   const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
   const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
@@ -4161,6 +4378,7 @@ test('an unreadable breaker state disables proxying and retries rule refresh wit
       } } },
       alarms: {
         create(name, info) { alarms.push({ name, ...info }); },
+        get(_name, callback) { callback(null); },
         clear(name) { clears.push(name); },
         onAlarm: { addListener(callback) { listenerCallback = callback; } }
       }
@@ -4168,7 +4386,7 @@ test('an unreadable breaker state disables proxying and retries rule refresh wit
     refreshRules() { refreshes++; }
   };
   vm.createContext(sandbox);
-  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\nlet breakerReadRetryDelay = 1000;\n${retryFunction}\n${readFunction}\n${listener}\nthis.read = readSuspended;`, sandbox);
+  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\nlet breakerStateRevision = 0;\nlet breakerReadRetryDelay = 1000;\n${retryFunction}\n${readFunction}\n${listener}\nthis.read = readSuspended;`, sandbox);
 
   let suspended = false;
   sandbox.read(value => { suspended = value; });
@@ -4230,6 +4448,10 @@ test('a failed session-storage breaker write still suspends redirects until the 
     } },
     alarms: {
       create(name, info) { alarms.push({ name, ...info }); },
+      get(name, callback) {
+        const pending = alarms.filter(a => a.name === name && a.when > now).sort((a, b) => b.when - a.when)[0];
+        callback(pending ? { scheduledTime: pending.when } : null);
+      },
       clear() {},
       onAlarm: { addListener(callback) { onAlarm = callback; } }
     }
@@ -4244,16 +4466,20 @@ test('a failed session-storage breaker write still suspends redirects until the 
     ${constants}
     let breakerFailures = [];
     let breakerFallbackUntil = 0;
+    let breakerStateRevision = 0;
+    let breakerStorageInFlight = false;
     let breakerReadRetryDelay = 1000;
     ${retryFunction}
     ${readFunction}
     ${extractFunction(serviceWorker, 'scheduleBreakerResume')}
+    ${extractFunction(serviceWorker, 'persistBreakerDeadline')}
     ${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}
     ${extractFunction(serviceWorker, 'resumeBreakerIfExpired')}
     ${alarmListener}
     this.fail = noteGlobalProxyFailure;
     this.read = readSuspended;
     this.snapshot = () => breakerFallbackUntil;
+    this.simulateWorkerRestart = () => { breakerFallbackUntil = 0; };
   `, sandbox);
 
   sandbox.fail();
@@ -4274,6 +4500,16 @@ test('a failed session-storage breaker write still suspends redirects until the 
     { name: 'bh-breaker-resume', when: deadline + 50 }
   ]);
 
+  // Simulate the worker stopping after the failed write. Session storage has no
+  // deadline and the volatile floor is gone, so readSuspended must consult the
+  // still-pending alarm before allowing an unrelated refresh to restore DNR.
+  sandbox.simulateWorkerRestart();
+  now = deadline - 100;
+  let suspendedAfterRestart = false;
+  sandbox.read(value => { suspendedAfterRestart = value; });
+  assert.equal(suspendedAfterRestart, true,
+    'a pending resume alarm preserves the cooldown after worker restart and a failed session write');
+
   now = deadline + 50;
   onAlarm({ name: 'bh-breaker-resume' });
   assert.equal(sandbox.snapshot(), 0, 'the volatile fail-safe clears after its cooldown');
@@ -4285,6 +4521,65 @@ test('a failed session-storage breaker write still suspends redirects until the 
   // permanently suspended because session storage has no key.
   onAlarm({ name: 'bh-breaker-resume' });
   assert.deepEqual(states, [true, false, false], 'a no-state expiry alarm still rebuilds current rules after worker restart');
+});
+
+test('a breaker opened during an asynchronous suspension read invalidates the stale result', () => {
+  const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
+  const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
+  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart, 'breaker constants exist');
+  const constants = serviceWorker.slice(constantsStart, constantsEnd);
+  let now = 100_000;
+  const stored = {};
+  const alarms = [];
+  let resolveAlarmRead = null;
+  const sandbox = {
+    Date: { now: () => now },
+    chrome: {
+      runtime: { lastError: null },
+      storage: { session: {
+        get(_defaults, callback) { callback({ bhSuspendedUntil: stored.bhSuspendedUntil || 0 }); },
+        set(value, callback) { Object.assign(stored, value); callback(); }
+      } },
+      alarms: {
+        create(name, info) { alarms.push({ name, ...info }); return Promise.resolve(); },
+        get(_name, callback) { resolveAlarmRead = callback; },
+        clear() { return Promise.resolve(true); }
+      }
+    },
+    refreshRules() {}
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';
+    ${constants}
+    let breakerFailures = [];
+    let breakerFallbackUntil = 0;
+    let breakerStateRevision = 0;
+    let breakerStorageInFlight = false;
+    let breakerReadRetryDelay = 1000;
+    ${extractFunction(serviceWorker, 'scheduleBreakerReadRetry')}
+    ${extractFunction(serviceWorker, 'scheduleBreakerResume')}
+    ${extractFunction(serviceWorker, 'persistBreakerDeadline')}
+    ${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}
+    ${extractFunction(serviceWorker, 'readSuspended')}
+    this.read = readSuspended;
+    this.fail = noteGlobalProxyFailure;
+  `, sandbox);
+
+  const results = [];
+  sandbox.read(value => results.push(value));
+  assert.equal(typeof resolveAlarmRead, 'function', 'the read is waiting for its asynchronous alarm lookup');
+
+  // A new breaker opens after the session read but before the older alarm
+  // lookup returns the empty result it observed earlier.
+  sandbox.fail();
+  now += 1;
+  sandbox.fail();
+  assert.equal(stored.bhSuspendedUntil, now + 40_000, 'the new cooldown is persisted');
+  assert.equal(alarms.length, 1, 'the new cooldown has its own resume alarm');
+
+  resolveAlarmRead(null); // Stale no-alarm result from before the breaker opened.
+  assert.deepEqual(results, [true], 'the older read must fail closed, never re-enable redirects');
 });
 
 test('breaker resume scheduling consumes rejected Promise results from the alarms API', () => {
@@ -4421,11 +4716,15 @@ test('retry re-requests the original URL when an img attribute still holds a pro
 
 test('CI repository write permission is limited to the release job', () => {
   const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/build.yml'), 'utf8');
+  assert.match(workflow, /^  pull_request:\s*\n\s+branches:\s*\n\s+- main\s*$/m,
+    'pull requests targeting main run the same test/build checks before merge');
   assert.match(workflow, /^permissions:\s*\n\s+contents:\s*read\s*$/m,
     'workflow defaults to read-only repository access');
   assert.doesNotMatch(workflow, /^permissions:\s*\n\s+contents:\s*write\s*$/m,
     'write access must not be granted at workflow scope');
   const releaseJob = workflow.match(/^  release:\s*\n([\s\S]*)$/m)?.[1] || '';
+  assert.match(releaseJob, /^    if: github\.event_name != 'pull_request' && github\.ref == 'refs\/heads\/main'$/m,
+    'only non-PR runs on main may publish or modify a GitHub release');
   assert.match(releaseJob, /^    permissions:\s*\n\s+contents:\s*write\s*$/m,
     'only the publishing job receives permission to upload a release');
   const testAndBuildJobs = workflow.match(/^  test:[\s\S]*?^  release:/m)?.[0] || '';
@@ -4442,3 +4741,107 @@ test('Keep-Fork-Alive repository write permission is limited to its commit job',
   assert.match(keepAliveJob, /^    permissions:\s*\n\s+contents:\s*write\s*$/m,
     'the commit job alone receives permission to push the keep-alive update');
 });
+
+test('manifest version dynamically controls package and release artifact names', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+  const buildScript = fs.readFileSync(path.join(ROOT, 'build.sh'), 'utf8');
+  const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'build.yml'), 'utf8');
+  const configuredVersion = String(manifest.version);
+  const escapedVersion = configuredVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  assert.match(buildScript, /json\.load\(f\)/,
+    'the build script reads the version from manifest.json');
+  assert.match(buildScript, /re\.fullmatch\([\s\S]*?version/,
+    'the build script validates the version before using it in a filename');
+  assert.match(buildScript, /ZIPFILE="\$OUTDIR\/bandwidth-guardian-\$VERSION\.zip"/,
+    'the package filename is derived from the validated manifest version');
+  assert.match(buildScript, /printf 'version=%s\\n' "\$VERSION" >> "\$GITHUB_OUTPUT_FILE"/,
+    'the package step exports the exact version after the ZIP is verified');
+  assert.match(workflow, /version: \$\{\{ steps\.package\.outputs\.version \}\}/,
+    'the build job output comes from the package step');
+  assert.match(workflow, /name: bandwidth-guardian-\$\{\{ steps\.package\.outputs\.version \}\}/,
+    'the Actions artifact name uses the package output');
+  assert.match(workflow, /path: dist\/bandwidth-guardian-\$\{\{ steps\.package\.outputs\.version \}\}\.zip/,
+    'the Actions artifact path uses the package output');
+  assert.match(workflow, /name: bandwidth-guardian-\$\{\{ needs\.build\.outputs\.version \}\}/,
+    'the release download uses the build job output');
+  assert.match(workflow, /VERSION="\$\{\{ needs\.build\.outputs\.version \}\}"/,
+    'the release job uses the same build job version output');
+  assert.doesNotMatch(workflow, /json\.load|steps\.version/,
+    'the workflow does not independently parse or duplicate the version');
+  assert.doesNotMatch(`${buildScript}\n${workflow}`, new RegExp(`(^|[^\\w.])${escapedVersion}($|[^\\w.])`),
+    'build and workflow scripts do not pin the current project version');
+});
+
+test('build ZIP is byte-reproducible across host time zones', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bandwidth-guardian-repro-'));
+  const buildForTimezone = timezone => {
+    const outDir = path.join(tempRoot, timezone.replace(/[^a-z0-9]/gi, '-'));
+    const build = spawnSync('bash', [path.join(ROOT, 'build.sh'), '--out', outDir], {
+      encoding: 'utf8',
+      env: { ...process.env, TZ: timezone }
+    });
+    assert.equal(build.status, 0, `${timezone} build succeeds:\n${build.stdout}\n${build.stderr}`);
+    const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8')).version;
+    return fs.readFileSync(path.join(outDir, `bandwidth-guardian-${version}.zip`));
+  };
+
+  try {
+    const utc = buildForTimezone('UTC');
+    const losAngeles = buildForTimezone('America/Los_Angeles');
+    assert.ok(utc.equals(losAngeles),
+      'fixed source timestamps must be archived in UTC, independent of the build host timezone');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('a manual manifest version bump builds a matching ZIP and GitHub output', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bandwidth-guardian-version-'));
+  const buildInputs = [
+    'build.sh', 'manifest.json', 'defaults.js', 'service-worker.js', 'prehook.js',
+    'content.js', 'popup.html', 'popup.js', 'options.html', 'options.js',
+    '_locales', 'icons', 'LICENSE'
+  ];
+  const bumpedVersion = '123.4.5';
+
+  try {
+    for (const item of buildInputs) {
+      fs.cpSync(path.join(ROOT, item), path.join(tempRoot, item), { recursive: true });
+    }
+
+    const manifestPath = path.join(tempRoot, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const invalidOutput = path.join(tempRoot, 'invalid-output.txt');
+    for (const [index, invalidVersion] of ['1.2', '1.2.65536', '0.0.0', '1.2.8٨'].entries()) {
+      manifest.version = invalidVersion;
+      fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+      const invalidBuild = spawnSync('bash', [path.join(tempRoot, 'build.sh'), '--out', path.join(tempRoot, `invalid-dist-${index}`), '--github-output', invalidOutput], {
+        encoding: 'utf8'
+      });
+      assert.notEqual(invalidBuild.status, 0, `${invalidVersion} must be rejected`);
+      assert.match(invalidBuild.stderr, /invalid (?:Chrome )?extension version/);
+      assert.equal(fs.existsSync(invalidOutput), false, 'failed builds do not publish a release version');
+    }
+
+    manifest.version = bumpedVersion;
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    const outputFile = path.join(tempRoot, 'github-output.txt');
+    const outDir = path.join(tempRoot, 'dist');
+    const build = spawnSync('bash', [path.join(tempRoot, 'build.sh'), '--out', outDir, '--github-output', outputFile], {
+      encoding: 'utf8'
+    });
+    assert.equal(build.status, 0, `bumped build succeeds:\n${build.stdout}\n${build.stderr}`);
+    assert.equal(fs.readFileSync(outputFile, 'utf8'), `version=${bumpedVersion}\n`);
+
+    const zipPath = path.join(outDir, `bandwidth-guardian-${bumpedVersion}.zip`);
+    assert.equal(fs.existsSync(zipPath), true, 'ZIP filename uses the manually bumped version');
+    const embeddedManifest = spawnSync('unzip', ['-p', zipPath, 'manifest.json'], { encoding: 'utf8' });
+    assert.equal(embeddedManifest.status, 0, 'the built ZIP contains its manifest');
+    assert.equal(JSON.parse(embeddedManifest.stdout).version, bumpedVersion,
+      'the packaged manifest version matches the ZIP and workflow output');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
