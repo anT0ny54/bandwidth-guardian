@@ -203,7 +203,7 @@ function createServer({ pagesDir }) {
 
   const browserLog = () => log.filter(e => !e.fromProxy);
 
-  return { server, log, browserLog, state, getImageUrlSource: getImageUrl.source };
+  return { server, browserLog, state, getImageUrlSource: getImageUrl.source };
 }
 
 module.exports = { createServer };

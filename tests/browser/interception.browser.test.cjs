@@ -30,7 +30,7 @@ const C = `http://cdn.test:${PORT}`;
 const PAGE = `http://page.test:${PORT}/pages`;
 const PROXY_BASE = `http://proxy.test:${PORT}/api/index`;
 
-let srv, ctx, sw;
+let srv, ctx, sw, profileDir = null;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function until(fn, ms = 8000, step = 50) {
@@ -89,10 +89,6 @@ function proxyResponses(page, prefixes) {
   const hit = r => r.urls.some(u => u.startsWith(`http://proxy.test:${PORT}/`) &&
     prefixes.some(p => u.includes(p) || u.includes(encodeURIComponent(p))));
   return netLog.filter(r => r.page === page && hit(r));
-}
-// Only responses Chrome reports as finished and not failed or cancelled.
-function completedProxyResponses(page, prefixes) {
-  return proxyResponses(page, prefixes).filter(r => r.finished && !r.failed);
 }
 // Wait until an element has actually loaded the candidate we just selected.
 // currentSrc is the proxy URL for proxied candidates and the original otherwise.
@@ -153,8 +149,8 @@ test.describe('Bandwidth Guardian in Chrome', { skip: SKIP }, () => {
   test.before(async () => {
     srv = createServer({ pagesDir: path.join(__dirname, 'pages') });
     await new Promise(r => srv.server.listen(PORT, '127.0.0.1', r));
-    const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'bh-profile-'));
-    ctx = await chromium.launchPersistentContext(profile, {
+    profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bh-profile-'));
+    ctx = await chromium.launchPersistentContext(profileDir, {
       executablePath: CHROME,
       headless: true,
       // Playwright disables extensions by default. Remove that default switch
@@ -169,8 +165,22 @@ test.describe('Bandwidth Guardian in Chrome', { skip: SKIP }, () => {
   });
   test.after(async () => {
     try { assertNoProxyLoops(); } finally {
-      await ctx?.close();
-      await new Promise(r => srv?.server.close(r));
+      try {
+        await ctx?.close();
+      } finally {
+        try {
+          if (srv?.server?.listening) {
+            await new Promise((resolve, reject) => {
+              srv.server.close(error => error ? reject(error) : resolve());
+            });
+          }
+        } finally {
+          if (profileDir) {
+            fs.rmSync(profileDir, { recursive: true, force: true });
+            profileDir = null;
+          }
+        }
+      }
     }
   });
 
