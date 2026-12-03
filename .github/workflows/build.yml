@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -54,7 +57,7 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ steps.package.outputs.version }}
 
     steps:
       - name: Checkout
@@ -63,23 +66,21 @@ jobs:
       - name: Ensure build script is executable
         run: chmod 755 ./build.sh
 
-      - name: Read manifest version
-        id: version
-        shell: bash
-        run: echo "version=$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"])')" >> "$GITHUB_OUTPUT"
-
       - name: Build extension
-        run: bash ./build.sh --out ./dist
+        id: package
+        shell: bash
+        run: bash ./build.sh --out ./dist --github-output "$GITHUB_OUTPUT"
 
       - name: Upload Actions artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bandwidth-guardian-${{ steps.version.outputs.version }}
-          path: dist/bandwidth-guardian-${{ steps.version.outputs.version }}.zip
+          name: bandwidth-guardian-${{ steps.package.outputs.version }}
+          path: dist/bandwidth-guardian-${{ steps.package.outputs.version }}.zip
           if-no-files-found: error
           retention-days: 30
 
   release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
