@@ -53,12 +53,14 @@ The raw `url=` form relies on the bandwidth-hero-proxy2 contract: an unencoded
 
 - **No duplicate proxying.** A higher-priority allow rule matches the proxy origin,
   so a proxied URL is never redirected again.
-- **Exemptions** (higher priority than the redirect): excluded domains (matched on
-  both the request host and the page or frame initiator; in `about:blank` and
-  `srcdoc` frames the inherited origin is used, the same as the DOM layers), favicons, `.ico`/`.svg`,
-  `data:` and `blob:` URLs, localhost, `*.localhost`, `*.local`, single-label
-  hosts, private and link-local IPv4 and IPv6 literals (including IPv4-mapped IPv6
-  and the full `fe80::/10` range). A public proxy cannot reach these.
+- **Exemptions.** Excluded domains are conditions on the redirect rule itself. They
+  are matched on both the request host and the page or frame initiator, and in
+  `about:blank` and `srcdoc` frames the inherited origin is used, the same as the
+  DOM layers. Favicons, `.ico`/`.svg`, localhost, `*.localhost`, `*.local`,
+  single-label hosts and private or link-local IPv4 and IPv6 literals (including
+  IPv4-mapped IPv6 and the full `fe80::/10` range) are exempted by higher-priority
+  allow rules, because a public proxy cannot reach them. `data:` and `blob:` URLs
+  are never matched at all, since the redirect pattern only matches `http(s)` URLs.
 - **Conflict URLs.** URLs containing `&quality=`, `&l=`, `&bw=`, `&jpeg=` or
   `&max_width=` (matched case-insensitively) would be truncated by the raw
   contract. The network rule skips them, and the DOM layer proxies them with an
@@ -88,9 +90,11 @@ Full coverage needs the DNR rules to install.
 in sync by hand, because the two worlds cannot share a runtime. The simulation
 suite checks their shared patterns and exercises the srcset parser in both.
 
-**Lazy loading.** While compression is active, both layers set `loading="lazy"`
-on images that have no `loading` attribute, and store a script-set value other
-than `eager` as `lazy`. An explicit `eager` is kept. Sites with their own
+**Lazy loading.** While compression is active, the isolated-world script sets
+`loading="lazy"` on `<img>` elements that have no `loading` attribute, and the
+MAIN-world script stores a script-set value other than `eager` as `lazy`. An
+explicit `eager` is kept. Before settings arrive, script-set `loading` values are
+held and applied once they do. Sites with their own
 lazy-loader attributes (`data-src`, `data-srcset` and similar) are left alone
 until their loader promotes a URL. Disabling compression, or excluding the page,
 restores the page's own `loading` behaviour for new images.
@@ -214,8 +218,13 @@ is not retried because of it.
 
 ## Tests
 
-Test runs use Node.js 24, which is also the CI runtime. Pass test files
-explicitly, because Node 21+ no longer accepts a bare `tests/` directory.
+CI runs on Node.js 24. Use Node.js 24 for release-equivalent local test runs.
+The latest local audit (2026-12-13) used Node.js 22.23.5: all 123 simulation
+tests passed, and the version 0.3.0 package build passed its ZIP integrity
+check. The real-browser suite was not run: no Chrome for Testing build was
+available and `playwright-core` was not installed, so Node reported it as
+skipped. Pass test files explicitly, because Node 21+ no longer accepts a bare
+`tests/` directory.
 
 ```sh
 # Simulation and unit tests (no browser needed)
@@ -235,6 +244,12 @@ CHROME_PATH="$(node -e "console.log(require('playwright-core').chromium.executab
 CHROME_PATH=/path/to/chrome-for-testing-or-chromium \
   node --test --test-concurrency=1 tests/browser/interception.browser.test.cjs
 
+# Full CI-equivalent run: both suites, serially (requires the browser setup above)
+CHROME_PATH=/path/to/chrome-for-testing-or-chromium \
+  node --test --test-concurrency=1 \
+    tests/interception-simulation.test.cjs \
+    tests/browser/interception.browser.test.cjs
+
 # Optional: exercise bhp2's real getImageUrl() instead of the built-in parser
 # git clone https://github.com/anT0ny54/bhp2 ../bhp2
 # ...and add BHP2_DIR=../bhp2 to either browser command.
@@ -245,9 +260,11 @@ CHROME_PATH=/path/to/chrome-for-testing-or-chromium \
   journal, the DNR rule shapes and the build and release contracts.
 - The browser suite drives real Chrome against a local mock origin and mock
   proxy. It checks the URLs the browser actually requested, using DevTools
-  network events. It skips unless both `playwright-core` and a valid
-  `CHROME_PATH` are available. **A skipped suite is not a passing result.** CI
-  installs both before running it.
+  network events. It requires both `playwright-core` and a valid Chrome for
+  Testing/Chromium executable selected by `CHROME_PATH`; a system browser alone
+  is not enough. If either dependency is missing, Node reports the browser suite
+  as skipped. **A skipped suite is not a passing result.** CI installs both
+  before running it.
 - The browser harness removes Playwright's default `--disable-extensions` switch.
   Without that, Chromium starts without the extension. Use Chrome for Testing or
   Chromium. Branded Chrome ignores the extension-loading flag.

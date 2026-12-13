@@ -147,6 +147,13 @@
   // CSS/SVG fragment references (url(#mask), url(#gradient)) name an element
   // in the current document, not a network image. Preserve them in fallback mode.
   function isLocalFragmentReference(value) { return String(value || "").trim().startsWith("#"); }
+  // Recording a failed original must also invalidate cached srcset rewrites, or a
+  // re-assigned identical srcset would re-proxy the failed candidate. KEEP IN SYNC
+  // with markUrlFailed in prehook.js.
+  function markUrlFailed(url) {
+    failedUrls.add(url);
+    srcsetCache = new WeakMap();
+  }
 
   // Only plain hostnames take part in exclusion. KEEP IN SYNC with EXCLUDE_HOST_RE
   // in service-worker.js / prehook.js / popup.js, so the DOM layer and the
@@ -280,6 +287,10 @@
   // still lets prehook proxy the real URL as soon as the site promotes it.
   // Template values are signals only and are never rewritten.
   function hasDeferredLazySource(el, kind) {
+    // Common case: no lazy-loader attribute at all. Return before parsing the
+    // current URL(s), which the loop below would otherwise do for every image.
+    const names = DEFERRED_URL_ATTRS[kind] || [];
+    if (!names.some(name => (el.getAttribute(name) || "").trim() !== "")) return false;
     const current = el.getAttribute(kind) || "";
     const currentUrls = kind === "src"
       ? new Set([resolveHttp(current)].filter(Boolean))
@@ -397,7 +408,7 @@
       // fails, so a delayed worker notification cannot re-arm that same URL.
       try {
         const original = curURL.searchParams.get("url");
-        if (original) failedUrls.add(stripHash(original));
+        if (original) markUrlFailed(stripHash(original));
       } catch {}
       // Claim token: the original this world's meta currently represents.
       // A lazy loader may promote a new URL after the first failure; the
@@ -581,7 +592,15 @@
       }
     }
 
-    for (const root of addedRoots) {
+    // A batch often adds a subtree and also some of its descendants (a framework
+    // inserting a container, then its children). Scanning the ancestor already
+    // covers every descendant, so only top-most added roots are scanned. The Set
+    // also drops a node that was recorded twice in the same batch.
+    const addedSet = new Set(addedRoots);
+    for (const root of addedSet) {
+      let nested = false;
+      for (let p = root.parentElement; p && !nested; p = p.parentElement) nested = addedSet.has(p);
+      if (nested) continue;
       // processCandidate(root) covers the root's own style attribute too.
       // Descendant inline styles are matched by STYLE_SELECTOR (which is
       // case-insensitive like CSS), so img/source only need rewriteImg here.
@@ -725,7 +744,7 @@
       chrome.runtime.sendMessage({ type: "bh-failed-list" }, res => {
         void chrome.runtime.lastError;
         if (res && Array.isArray(res.urls)) {
-          for (const url of res.urls) if (typeof url === "string") failedUrls.add(stripHash(url));
+          for (const url of res.urls) if (typeof url === "string") markUrlFailed(stripHash(url));
           // The 400 ms settings wait may already have expired. Keep MAIN-world
           // interception in sync when the worker's response arrives late.
           if (opts) publishPrehookSettings(opts);
@@ -784,7 +803,7 @@
     const items = msg.items
       .filter(it => it && typeof it.original === "string")
       .map(it => ({ original: it.original, proxyUrl: typeof it.proxyUrl === "string" ? it.proxyUrl : "" }));
-    for (const it of items) failedUrls.add(stripHash(it.original));
+    for (const it of items) markUrlFailed(stripHash(it.original));
     if (items.length) {
       // The bypass rules are confirmed at this point: restore pending elements
       // now instead of waiting for the safety timeout. Only this world's own

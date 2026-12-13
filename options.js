@@ -132,30 +132,16 @@ function isValidProxyBase(value) {
   } catch { return false; }
 }
 
+// Save and Reset reload only the tab that opened Settings (README "Settings").
+// Without a live http(s) opener there is nothing to reload: never guess another
+// tab, because that would reload a page the user did not change settings for.
 async function reloadCurrentPage() {
-  const isHttpUrl = url => /^https?:\/\//i.test(String(url || ""));
-  // B14: prefer the tab that opened Settings. Only http(s) tabs qualify below,
-  // so this page itself (chrome-extension://) can never be reloaded by mistake.
-  if (openerTabId != null) {
-    try {
-      const opener = await chrome.tabs.get(openerTabId);
-      if (isHttpUrl(opener.url)) {
-        await chrome.tabs.reload(openerTabId);
-        return;
-      }
-    } catch {}
-  }
+  if (openerTabId == null) return;
   try {
-    const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (active?.id != null && isHttpUrl(active.url)) {
-      await chrome.tabs.reload(active.id);
-      return;
+    const opener = await chrome.tabs.get(openerTabId);
+    if (/^https?:\/\//i.test(String(opener?.url || ""))) {
+      await chrome.tabs.reload(openerTabId);
     }
-    const tabs = await chrome.tabs.query({ currentWindow: true });
-    const page = tabs
-      .filter(tab => tab.id != null && isHttpUrl(tab.url))
-      .sort((a, b) => Number(b.lastAccessed || 0) - Number(a.lastAccessed || 0))[0];
-    if (page?.id != null) await chrome.tabs.reload(page.id);
   } catch {}
 }
 
@@ -308,14 +294,15 @@ qualityPresets.forEach(btn => {
 
 customQualityEl.addEventListener("input", () => {
   markEdit("quality");
-  const v = parseInt(customQualityEl.value, 10);
-  if (!isNaN(v) && v >= 1 && v <= 100) {
-    qualityPresets.forEach(b => b.classList.remove("active"));
-    qualityCustomEl.hidden = false;
-  } else if (customQualityEl.value === "") {
+  if (customQualityEl.value === "") {
     dirty.quality = false;
     setQualityUI(savedQuality);
+    return;
   }
+  // Any typed value (even an invalid one that Save will reject) replaces the
+  // preset highlight, so the UI never shows a preset as the pending choice.
+  qualityPresets.forEach(b => b.classList.remove("active"));
+  qualityCustomEl.hidden = false;
 });
 
 widthPresets.forEach(btn => {
@@ -330,14 +317,14 @@ widthPresets.forEach(btn => {
 
 customWidthEl.addEventListener("input", () => {
   markEdit("width");
-  const v = parseCustomWidth(customWidthEl.value);
-  if (v !== null) {
-    widthPresets.forEach(b => b.classList.remove("active"));
-    widthCustomEl.hidden = false;
-  } else if (customWidthEl.value === "") {
+  if (customWidthEl.value === "") {
     dirty.width = false;
     setWidthUI(savedWidth);
+    return;
   }
+  // Same rule as quality: a typed value replaces the preset highlight.
+  widthPresets.forEach(b => b.classList.remove("active"));
+  widthCustomEl.hidden = false;
 });
 
 proxyBaseEl.addEventListener("input", () => { markEdit("proxyBase"); proxyBaseEl.classList.remove("invalid"); });

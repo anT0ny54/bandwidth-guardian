@@ -87,8 +87,22 @@
     // Keep this element on the direct path for the failed URL. A later setter
     // call clears the marker only when it supplies a different, non-failed URL.
     markFailed(el);
-    try { if (meta.originalSrcset) nativeSetSrcset(el, meta.originalSrcset); } catch {}
+    // Restore the original srcset only while it still carries proxy candidates.
+    // A srcset the page rewrote with direct URLs in the meantime must not be
+    // replaced by stale originals. KEEP IN SYNC with restoreOriginal() in content.js.
+    try {
+      const proxyHost = currentProxyHost();
+      if (meta.originalSrcset && proxyHost && (el.getAttribute("srcset") || "").includes(proxyHost)) {
+        nativeSetSrcset(el, meta.originalSrcset);
+      }
+    } catch {}
     try { if (meta.originalSrc) nativeSetSrc(el, meta.originalSrc); } catch {}
+  }
+
+  // Lower-cased host (with port) of the configured proxy, or "" when none.
+  // KEEP IN SYNC with proxyHost in content.js.
+  function currentProxyHost() {
+    try { return proxyOrigin ? new URL(proxyOrigin).host.toLowerCase() : ""; } catch { return ""; }
   }
 
   const FAILED_ATTR = "data-bh-failed";
@@ -102,6 +116,14 @@
     return r && /^https?:$/.test(r.protocol) ? r.href : null;
   };
   function isLocalFragmentReference(value) { return String(value || "").trim().startsWith("#"); }
+  // Recording a failed original must also invalidate cached srcset rewrites:
+  // a cached output would otherwise send the failed candidate back through the
+  // proxy when the page re-assigns the same srcset string (the worker's dedupe
+  // then leaves the image broken). KEEP IN SYNC with markUrlFailed in content.js.
+  function markUrlFailed(url) {
+    failedUrls.add(url);
+    srcsetCache = new WeakMap();
+  }
   const isHttp = u => /^https?:\/\//i.test(u);
   // Same tokenizer as service-worker.js / content.js / popup.js: split on commas
   // and ANY whitespace (a narrower class here let a pasted non-breaking space
@@ -221,7 +243,7 @@
       // candidate), including when the worker's retry notification is delayed.
       try {
         const original = new URL(cur).searchParams.get("url");
-        if (original) { const u = new URL(original); u.hash = ""; failedUrls.add(u.href); }
+        if (original) { const u = new URL(original); u.hash = ""; markUrlFailed(u.href); }
       } catch {}
       // Claim token: the original this world's meta currently represents.
       // A lazy loader may promote a new URL after the first failure; the
@@ -1150,7 +1172,7 @@
         const proxy = safeURL(it.proxyUrl);
         if (proxy) { proxy.hash = ""; proxyToOriginal.set(proxy.href, o); }
       }
-      failedUrls.add(o); // never hand it to the proxy again on this page
+      markUrlFailed(o); // never hand it to the proxy again on this page
     }
     if (!originals.size) return;
     const matched = new Set(); // originals located in an accessible place
