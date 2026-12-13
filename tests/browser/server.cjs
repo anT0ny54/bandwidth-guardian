@@ -114,13 +114,13 @@ function createServer({ pagesDir }) {
 
     try {
       if (host === 'proxy.test') return proxy(req, res, u, entry);
-      return origin(req, res, u, host);
+      return origin(res, u);
     } catch (e) {
       res.statusCode = 500; res.end(String(e));
     }
   });
 
-  function origin(req, res, u, host) {
+  function origin(res, u) {
     const p = u.pathname;
     res.setHeader('cache-control', 'no-store');
     res.setHeader('access-control-allow-origin', '*');
