@@ -4859,3 +4859,54 @@ test('a manual manifest version bump builds a matching ZIP and GitHub output', (
   }
 });
 
+
+test('popup removes every overlapping exclusion entry that covers the current site', async () => {
+  const run = async (excludeDomains, host) => {
+    let written = null;
+    const settingsRevision = {};
+    const state = { excludeDomains };
+    const harness = functionFrom(popupSource,
+      ['parseDomains', 'findExcludedDomain', 'removeDomainToken', 'toggleSiteExclusion'], {
+        EXCLUDE_HOST_RE: constRegex(popupSource, 'EXCLUDE_HOST_RE'),
+        currentIsWeb: true, currentHost: host, siteUiRevision: 1,
+        settingsRevision, state, popupStorageWriteInProgress: false,
+        setPopupStorageBusy() {}, DEFAULTS: { excludeDomains: '' },
+        chrome: { storage: { sync: {
+          get: async () => ({ excludeDomains: state.excludeDomains }),
+          set: async value => { written = value; }
+        } } },
+        markSettingsRevision(key) { settingsRevision[key] = (settingsRevision[key] || 0) + 1; },
+        loadSiteUI() {}, showNudge() {}
+      });
+    await harness.fn();
+    return written.excludeDomains;
+  };
+
+  // Removing a child-domain exclusion must not leave its parent entry behind.
+  assert.equal(await run('example.com\nsub.example.com', 'sub.example.com'), '',
+    'both covering entries are removed, so the site is no longer excluded');
+  assert.equal(await run('example.com\nkeep.test\nsub.example.com', 'sub.example.com'), 'keep.test',
+    'unrelated entries are kept and separators stay normalized');
+  // A site that is not excluded is added without touching existing entries.
+  assert.equal(await run('other.example', 'new.example'), 'other.example\nnew.example');
+});
+
+test('page-level exclusion host falls back to the inherited origin for about:blank and srcdoc frames', () => {
+  const pageHostname = (href, hostname, origin) => {
+    const sandbox = { location: { href, hostname }, window: { origin }, URL };
+    return functionFrom(content, 'pageHostname', sandbox).fn();
+  };
+  assert.equal(pageHostname('https://Excluded.Example/a', 'Excluded.Example', 'https://Excluded.Example'), 'excluded.example',
+    'a normal page keeps its own lowercase hostname');
+  assert.equal(pageHostname('about:blank', '', 'https://excluded.example'), 'excluded.example',
+    'an about:blank frame uses the origin it inherited from its creator');
+  assert.equal(pageHostname('about:srcdoc', '', 'https://excluded.example'), 'excluded.example');
+  assert.equal(pageHostname('about:blank', '', 'null'), '',
+    'an opaque origin yields no host and so no page-level exclusion');
+
+  // Both DOM layers must implement the same rule.
+  const prehookSource = extractFunction(prehook, 'pageHostname');
+  const contentSource = extractFunction(content, 'pageHostname');
+  assert.equal(prehookSource.replace(/\s+/g, ' '), contentSource.replace(/\s+/g, ' '),
+    'prehook.js and content.js share one pageHostname definition');
+});
