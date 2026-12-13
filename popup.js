@@ -287,13 +287,20 @@ async function toggleSiteExclusion() {
     // Prefer a newer storage event received while this read was in flight.
     const raw = String((settingsRevision.excludeDomains === readRevision
       ? d.excludeDomains : state.excludeDomains) || "");
-    const excludedDomain = findExcludedDomain(host, parseDomains(raw));
-    let next;
-    if (excludedDomain) {
-      // Normalize separators when removing a token so deleting the first or a
-      // middle entry cannot leave leading commas or doubled separators.
-      next = removeDomainToken(raw, excludedDomain);
-    } else {
+    // Entries can overlap (for example "example.com" and "sub.example.com").
+    // Remove every entry that covers this host: removing only the first match
+    // would leave another entry still excluding the site, and the button would
+    // keep offering "Remove exclusion".
+    let next = raw;
+    let covering = findExcludedDomain(host, parseDomains(next));
+    const wasExcluded = !!covering;
+    while (covering) {
+      // removeDomainToken normalizes separators, so removing an entry cannot
+      // leave leading commas or doubled separators behind.
+      next = removeDomainToken(next, covering);
+      covering = findExcludedDomain(host, parseDomains(next));
+    }
+    if (!wasExcluded) {
       next = raw.trim() ? raw.replace(/[\s,]*$/, "") + "\n" + host : host;
     }
     try { await chrome.storage.sync.set({ excludeDomains: next }); }

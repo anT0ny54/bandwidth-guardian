@@ -28,7 +28,16 @@
   let failedUrls = new Set(); // originals whose proxy request failed in this tab
   const proxyUrlCache = new Map();
   const PROXY_CACHE_LIMIT = 512;
-  const pageHost = location.hostname.toLowerCase();
+  // Host used for the page-level exclusion check. A frame whose URL is about:blank
+  // or srcdoc has an empty location.hostname, but Chrome applies
+  // excludedInitiatorDomains with the inherited origin, so fall back to it.
+  // KEEP IN SYNC between prehook.js and content.js.
+  function pageHostname() {
+    const direct = String(location.hostname || "").toLowerCase();
+    if (direct) return direct;
+    try { return new URL(window.origin).hostname.toLowerCase(); } catch { return ""; }
+  }
+  const pageHost = pageHostname();
   let pageExcluded = false;
 
   // Elements waiting for settings. The queue is temporary: settings normally
