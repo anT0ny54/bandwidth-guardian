@@ -3792,7 +3792,7 @@ test('architecture markers: network redirect is the primary layer, DOM layers de
 });
 
 test('late failed-list responses merge into content state and republish to prehook', () => {
-  assert.match(content, /for \(const url of res\.urls\) if \(typeof url === "string"\) failedUrls\.add\(stripHash\(url\)\)/);
+  assert.match(content, /for \(const url of res\.urls\) if \(typeof url === "string"\) markUrlFailed\(stripHash\(url\)\)/);
   assert.match(content, /if \(opts\) publishPrehookSettings\(opts\)/);
   assert.doesNotMatch(content, /failedUrls = new Set\(res\.urls/);
   assert.match(prehook, /el\.getAttribute\(PENDING_ORIGINAL_ATTR\) !== token/);
@@ -4909,4 +4909,194 @@ test('page-level exclusion host falls back to the inherited origin for about:bla
   const contentSource = extractFunction(content, 'pageHostname');
   assert.equal(prehookSource.replace(/\s+/g, ' '), contentSource.replace(/\s+/g, ' '),
     'prehook.js and content.js share one pageHostname definition');
+});
+
+test('options: a typed custom quality or width replaces the preset highlight even when the value is invalid', async () => {
+  const classSet = () => {
+    const names = new Set();
+    return {
+      add: c => names.add(c),
+      remove: c => names.delete(c),
+      toggle: (c, on) => { const v = on === undefined ? !names.has(c) : !!on; if (v) names.add(c); else names.delete(c); return v; },
+      contains: c => names.has(c)
+    };
+  };
+  const makeEl = (id, dataset = {}) => {
+    const handlers = {};
+    return {
+      id, dataset, value: '', checked: false, disabled: false, hidden: false,
+      textContent: '', classList: classSet(),
+      addEventListener(type, fn) { handlers[type] = fn; },
+      handlers, focus() {}
+    };
+  };
+  const elements = Object.create(null);
+  const getEl = id => elements[id] || (elements[id] = makeEl(id));
+  const qualityPresets = [45, 60, 80].map(q => makeEl('', { q: String(q) }));
+  const widthPresets = [768, 1024, 0].map(w => makeEl('', { w: String(w) }));
+  const document = {
+    getElementById: getEl,
+    querySelectorAll(selector) {
+      if (selector === '#qualityPresets .preset') return qualityPresets;
+      if (selector === '#widthPresets  .preset') return widthPresets;
+      return [];
+    }
+  };
+  const sandbox = {
+    document,
+    location: { search: '' },
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    chrome: {
+      runtime: { getManifest: () => ({ version: '0.0.0' }) },
+      storage: {
+        sync: { get: async () => ({}), set: async () => {} },
+        local: { get: async () => ({}) },
+        onChanged: { addListener() {} }
+      },
+      tabs: {}
+    }
+  };
+  const defaultsSource = fs.readFileSync(path.join(ROOT, 'defaults.js'), 'utf8');
+  vm.createContext(sandbox);
+  vm.runInContext(`${defaultsSource}\n${optionsSource}`, sandbox);
+  await new Promise(resolve => setTimeout(resolve, 5)); // let the startup load settle
+
+  const activeQuality = () => qualityPresets.filter(b => b.classList.contains('active')).map(b => b.dataset.q);
+  const activeWidth = () => widthPresets.filter(b => b.classList.contains('active')).map(b => b.dataset.w);
+  assert.deepEqual(activeQuality(), ['60'], 'the saved quality preset is highlighted at startup');
+  assert.deepEqual(activeWidth(), ['768'], 'the saved width preset is highlighted at startup');
+
+  const customQuality = getEl('customQuality');
+  customQuality.value = '150'; // invalid: Save rejects it
+  customQuality.handlers.input();
+  assert.deepEqual(activeQuality(), [], 'an invalid typed quality must not leave a preset looking selected');
+  assert.equal(getEl('qualityCustom').hidden, false, 'the Custom badge shows for the typed value');
+
+  customQuality.value = '';
+  customQuality.handlers.input();
+  assert.deepEqual(activeQuality(), ['60'], 'clearing the custom field restores the saved preset');
+  assert.equal(getEl('qualityCustom').hidden, true);
+
+  const customWidth = getEl('customWidth');
+  customWidth.value = '-5'; // invalid: Save rejects it
+  customWidth.handlers.input();
+  assert.deepEqual(activeWidth(), [], 'an invalid typed width must not leave a preset looking selected');
+  assert.equal(getEl('widthCustom').hidden, false);
+
+  customWidth.value = '';
+  customWidth.handlers.input();
+  assert.deepEqual(activeWidth(), ['768'], 'clearing the custom width restores the saved preset');
+  assert.equal(getEl('widthCustom').hidden, true);
+});
+
+test('a deferred fallback restore never overwrites a srcset the page rewrote to direct candidates (MAIN and isolated worlds agree)', () => {
+  const h = createDomHarness();
+  const candidate = 'https://cdn.example/deferred/a.jpg?w=40&quality=80';
+  const knownBad = 'https://cdn.example/known-bad.jpg';
+  h.publishSettings({ redirect: false, failed: [knownBad] });
+
+  const img = new h.HTMLImageElement();
+  img.srcset = `${candidate} 1x`;
+  const proxyCandidate = img.getAttribute('srcset').split(' ')[0];
+  assertProxied(proxyCandidate, candidate);
+  img.currentSrc = proxyCandidate;
+  img.dispatchEvent({ type: 'error' });   // proxy failed: restore is claimed and deferred
+
+  // The page now replaces srcset with a candidate the worker already knows is
+  // bad. It is kept direct, so no proxy URL remains in the attribute.
+  img.srcset = `${knownBad} 1x`;
+  const timer = [...h.timerCallbacks.entries()].filter(([, entry]) => entry.delay === 1500).at(-1)[1];
+  timer.callback();
+
+  assert.equal(img.getAttribute('srcset'), `${knownBad} 1x`,
+    'the stale originals must not replace the page\'s newer srcset');
+});
+
+test('a mutation batch scans each added subtree once, even when a descendant is also in the batch', () => {
+  const imgs = [];
+  const processed = [];
+  const descendants = new Map();
+  const node = (name, parentElement) => ({
+    nodeType: 1, name, parentElement,
+    querySelectorAll(selector) { return selector === 'img,source' ? (descendants.get(name) || []) : []; }
+  });
+  const P = node('P', null);
+  const C = node('C', P);
+  const D = node('D', C);
+  descendants.set('P', [C, D]);
+  descendants.set('C', [D]);
+
+  const sandbox = {
+    destroyed: false, active: true,
+    addedRoots: [], imageTargets: new Set(), styleTargets: new Set(),
+    CANDIDATE_SELECTOR: 'img,source', STYLE_SELECTOR: "[style*='url(' i]",
+    processCandidate(el) { processed.push(el.name); },
+    rewriteImg(el) { imgs.push(el.name); },
+    rewriteInlineStyles() {},
+    failedEls: { has: () => false }, doneImg: new WeakSet(), doneStyle: new WeakSet(),
+    resolveHttp: value => value, shouldSkip: () => false
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(`${extractFunction(content, 'processMutations')}\nthis.run = processMutations;`, sandbox);
+  sandbox.run([{ type: 'childList', addedNodes: [P, C] }]);
+
+  assert.deepEqual(processed, ['P'], 'only the top-most added root is treated as a root');
+  assert.deepEqual(imgs, ['C', 'D'], 'each descendant is rewritten once, not once per added ancestor');
+});
+
+test('a srcset the page re-assigns after a candidate failed is never re-proxied (MAIN world)', () => {
+  const h = createDomHarness();
+  h.publishSettings({ redirect: false });
+  const original = 'https://cdn.example/srcset-known-failure.png';
+  const img = new h.HTMLImageElement();
+  img.srcset = `${original} 1x`;
+  const proxiedCandidate = img.getAttribute('srcset').split(' ')[0];
+  assertProxied(proxiedCandidate, original);
+
+  // The proxy response for that candidate fails inside the page.
+  img.currentSrc = proxiedCandidate;
+  img.dispatchEvent({ type: 'error' });
+
+  // A framework re-render assigns the identical srcset string again. A cached
+  // rewrite must not send the known-failed candidate back through the proxy.
+  img.srcset = `${original} 1x`;
+  assert.equal(img.getAttribute('srcset'), `${original} 1x`,
+    'the known-failed candidate is kept direct, not re-proxied from the srcset cache');
+});
+
+test('every failed-URL record goes through markUrlFailed, which invalidates the srcset cache', () => {
+  for (const [name, source] of [['prehook.js', prehook], ['content.js', content]]) {
+    const helper = extractFunction(source, 'markUrlFailed');
+    assert.match(helper, /srcsetCache = new WeakMap\(\)/, `${name}: helper clears the srcset cache`);
+    const bareAdds = source.split('\n').filter(line => /failedUrls\.add\(/.test(line) && !/^\s*failedUrls\.add\(url\);$/.test(line));
+    assert.deepEqual(bareAdds, [], `${name}: failures are recorded only through markUrlFailed`);
+  }
+});
+
+test('options Save and Reset reload only the tab that opened Settings, never a guessed tab', async () => {
+  const calls = [];
+  const tabs = {
+    get: async id => { calls.push(['get', id]); if (id === 4) return { url: 'https://example.com/' }; throw new Error('No tab'); },
+    query: async () => { calls.push(['query']); return [{ id: 9, url: 'https://other.example/', lastAccessed: 99 }]; },
+    reload: async id => { calls.push(['reload', id]); }
+  };
+  const chrome = { tabs };
+
+  // Settings opened directly (no ?tab=): nothing may be reloaded.
+  let { fn } = functionFrom(optionsSource, 'reloadCurrentPage', { openerTabId: null, chrome });
+  await fn();
+  assert.deepEqual(calls, [], 'no opener means no lookup, no reload and no guessed tab');
+
+  // Live opener on an http(s) page: exactly that tab is reloaded.
+  ({ fn } = functionFrom(optionsSource, 'reloadCurrentPage', { openerTabId: 4, chrome }));
+  await fn();
+  assert.deepEqual(calls, [['get', 4], ['reload', 4]], 'the opener is reloaded');
+
+  // Opener closed: no fallback to another (most recently used) tab.
+  calls.length = 0;
+  ({ fn } = functionFrom(optionsSource, 'reloadCurrentPage', { openerTabId: 7, chrome }));
+  await fn();
+  assert.deepEqual(calls, [['get', 7]], 'a closed opener is looked up once and nothing else is queried or reloaded');
 });
