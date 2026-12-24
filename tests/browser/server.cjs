@@ -96,27 +96,34 @@ function createServer({ pagesDir }) {
   const state = { proxyDown: false };
 
   const server = http.createServer(async (req, res) => {
-    const host = String(req.headers.host || '').split(':')[0];
-    const u = new URL(req.url, `http://${req.headers.host}`);
-    const entry = {
-      host,
-      path: u.pathname,
-      url: `http://${req.headers.host}${req.url}`,
-    };
-    // Requests are logged when they reach the server. Whether Chrome actually
-    // completed a response is decided browser-side (see recordNetwork in the
-    // browser test), not from this log.
-    // Upstream fetches made by the mock proxy itself carry x-from-proxy and are
-    // not browser requests. Flag the entry it belongs to, rather than whichever
-    // entry happened to be logged last.
-    entry.fromProxy = !!req.headers['x-from-proxy'];
-    if (u.pathname !== '/favicon.ico') log.push(entry);
-
     try {
-      if (host === 'proxy.test') return proxy(req, res, u, entry);
+      const requestHost = req.headers.host || 'localhost';
+      const host = String(requestHost).split(':')[0];
+      const u = new URL(req.url, `http://${requestHost}`);
+      const entry = {
+        host,
+        path: u.pathname,
+        url: `http://${requestHost}${req.url}`,
+      };
+      // Requests are logged when they reach the server. Whether Chrome actually
+      // completed a response is decided browser-side (see recordNetwork in the
+      // browser test), not from this log.
+      // Upstream fetches made by the mock proxy itself carry x-from-proxy and are
+      // not browser requests. Flag the entry it belongs to, rather than whichever
+      // entry happened to be logged last.
+      entry.fromProxy = !!req.headers['x-from-proxy'];
+      if (u.pathname !== '/favicon.ico') log.push(entry);
+
+      // Await the proxy so upstream rejections are caught by this handler.
+      if (host === 'proxy.test') return await proxy(req, res, u, entry);
       return origin(res, u);
     } catch (e) {
-      res.statusCode = 500; res.end(String(e));
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.statusCode = 500;
+      res.end(String(e));
     }
   });
 
