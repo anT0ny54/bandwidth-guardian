@@ -7,6 +7,10 @@ const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
+const http = require('node:http');
+const net = require('node:net');
+const { EventEmitter } = require('node:events');
+const { createServer: createBrowserTestServer } = require('./browser/server.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const prehook = fs.readFileSync(path.join(ROOT, 'prehook.js'), 'utf8');
@@ -14,6 +18,16 @@ const content = fs.readFileSync(path.join(ROOT, 'content.js'), 'utf8');
 const popupSource = fs.readFileSync(path.join(ROOT, 'popup.js'), 'utf8');
 const optionsSource = fs.readFileSync(path.join(ROOT, 'options.js'), 'utf8');
 const serviceWorker = fs.readFileSync(path.join(ROOT, 'service-worker.js'), 'utf8');
+const defaultsSource = fs.readFileSync(path.join(ROOT, 'defaults.js'), 'utf8');
+// Source slice holding the shared URL/host patterns declared at the end of defaults.js.
+const sharedPatternSource = defaultsSource.slice(defaultsSource.indexOf('var SKIP_PATTERN'));
+// defaults.js evaluated in its own context: the shared pattern values.
+function defaultsValues() {
+  const sandbox = {};
+  vm.createContext(sandbox);
+  vm.runInContext(defaultsSource, sandbox);
+  return sandbox;
+}
 
 
 test('shared defaults are declared once and loaded before classic consumers', () => {
@@ -1065,7 +1079,7 @@ test('popup storage lock keeps exclusion disabled for invalid hostnames', () => 
     excludeBtn,
     currentIsWeb: true,
     currentHost: 'invalid_host.example',
-    EXCLUDE_HOST_RE: constRegex(popupSource, 'EXCLUDE_HOST_RE'),
+    EXCLUDE_HOST_RE: constRegex(defaultsSource, 'EXCLUDE_HOST_RE'),
     popupStorageWriteInProgress: false
   });
 
@@ -1095,7 +1109,7 @@ test('popup site card ignores stale asynchronous tab lookups', async () => {
     currentHost: '',
     currentIsWeb: false,
     popupStorageWriteInProgress: false,
-    EXCLUDE_HOST_RE: constRegex(popupSource, 'EXCLUDE_HOST_RE'),
+    EXCLUDE_HOST_RE: constRegex(defaultsSource, 'EXCLUDE_HOST_RE'),
     chrome: { tabs: { query: () => new Promise(resolve => { tabReads.push(resolve); }) } },
     siteNameEl: { textContent: '' },
     excludeBtn: { disabled: false, textContent: '' },
@@ -1134,7 +1148,7 @@ test('popup site card clears stale UI when the active-tab query fails or returns
     currentTabId: 7,
     currentHost: 'old.example',
     currentIsWeb: true,
-    EXCLUDE_HOST_RE: constRegex(popupSource, 'EXCLUDE_HOST_RE'),
+    EXCLUDE_HOST_RE: constRegex(defaultsSource, 'EXCLUDE_HOST_RE'),
     chrome: { tabs: { query: () => new Promise((resolve, reject) => pending.push({ resolve, reject })) } },
     siteNameEl: { textContent: 'old.example' },
     excludeBtn: { disabled: false, textContent: 'Remove exclusion' },
@@ -1179,7 +1193,7 @@ test('popup exclusion toggle aborts when the active site changes during its stor
   let refreshed = 0;
   let nudges = 0;
   const harness = functionFrom(popupSource, 'toggleSiteExclusion', {
-    EXCLUDE_HOST_RE: constRegex(popupSource, 'EXCLUDE_HOST_RE'),
+    EXCLUDE_HOST_RE: constRegex(defaultsSource, 'EXCLUDE_HOST_RE'),
     currentIsWeb: true,
     currentHost: 'old.example',
     siteUiRevision: 4,
@@ -1317,7 +1331,7 @@ test('popup exclusion read and write failures are reported', async () => {
     const errors = [];
     const settingsRevision = {};
     const host = functionFrom(popupSource, 'toggleSiteExclusion', {
-      EXCLUDE_HOST_RE: constRegex(popupSource, 'EXCLUDE_HOST_RE'),
+      EXCLUDE_HOST_RE: constRegex(defaultsSource, 'EXCLUDE_HOST_RE'),
       currentIsWeb: true,
       currentHost: 'example.com',
       siteUiRevision: 1,
@@ -1764,24 +1778,26 @@ test('extension and browser HTML pages use unique DOM ids and resolve static UI 
   }
 });
 
-test('exclusion hostname rule is identical in every layer; network rules, DOM layer and popup agree', () => {
-  const reference = constRegex(serviceWorker, 'EXCLUDE_HOST_RE').source;
-  for (const [file, src] of [['prehook.js', prehook], ['content.js', content], ['popup.js', popupSource]]) {
-    assert.equal(constRegex(src, 'EXCLUDE_HOST_RE').source, reference, `${file}: EXCLUDE_HOST_RE differs from service-worker.js`);
+test('exclusion hostname rule is declared once in defaults.js; network rules, DOM layer and popup agree', () => {
+  const reference = constRegex(defaultsSource, 'EXCLUDE_HOST_RE').source;
+  assert.equal(constRegex(prehook, 'EXCLUDE_HOST_RE').source, reference,
+    'prehook.js (MAIN world) keeps a copy that must match defaults.js');
+  for (const [file, src] of [['service-worker.js', serviceWorker], ['content.js', content], ['popup.js', popupSource]]) {
+    assert.doesNotMatch(src, /(?:const|var|let) EXCLUDE_HOST_RE\s*=/, `${file} must use the defaults.js rule, not a copy`);
   }
 
-  const swParse = functionFrom(serviceWorker, 'parseExcluded', { EXCLUDE_HOST_RE: constRegex(serviceWorker, 'EXCLUDE_HOST_RE') });
-  const domSet = functionFrom(content, 'domainSet', { EXCLUDE_HOST_RE: constRegex(content, 'EXCLUDE_HOST_RE') });
-  const popupFind = functionFrom(popupSource, 'findExcludedDomain', { EXCLUDE_HOST_RE: constRegex(popupSource, 'EXCLUDE_HOST_RE') });
-  const popupParse = functionFrom(popupSource, 'parseDomains');
+  const shared = defaultsValues();
+  const popupFind = functionFrom(popupSource, 'findExcludedDomain', { EXCLUDE_HOST_RE: constRegex(defaultsSource, 'EXCLUDE_HOST_RE') });
+  const popupParse = functionFrom(popupSource, 'parseDomains', { normalizeDomainToken: shared.normalizeDomainToken });
 
   // Underscores, ports, wildcards and malformed labels are not plain hostnames.
   const input = 'good.example, foo_bar.example\u00a0sub.good.example,\tBAD..x,https://port.example:8443/path, *.wild.example';
-  const honored = JSON.parse(JSON.stringify(swParse.fn(input))).sort();
+  const honored = JSON.parse(JSON.stringify(shared.excludedHostsFrom(input))).sort();
   assert.deepEqual(honored, ['good.example', 'sub.good.example']);
-
-  assert.deepEqual(JSON.parse(JSON.stringify([...domSet.fn(input)])).sort(), honored,
-    'the content-script layer keeps exactly the entries the network rules keep');
+  assert.match(serviceWorker, /var excludedDomains = excludedHostsFrom\(opts\.excludeDomains\);/,
+    'the network rules use the shared exclusion helper');
+  assert.match(content, /excludedDomains = new Set\(excludedHostsFrom\(opts\.excludeDomains\)\);/,
+    'the isolated content script uses the same shared exclusion helper');
 
   const candidates = ['good.example', 'sub.good.example', 'foo_bar.example', 'x.foo_bar.example', 'other.example', 'port.example'];
   const h = createDomHarness();
@@ -1801,7 +1817,7 @@ test('exclusion hostname rule is identical in every layer; network rules, DOM la
 test('popup shows a site that cannot be excluded as not available, never as excluded', async () => {
   const harness = functionFrom(popupSource, 'loadSiteUI', {
     URL,
-    EXCLUDE_HOST_RE: constRegex(popupSource, 'EXCLUDE_HOST_RE'),
+    EXCLUDE_HOST_RE: constRegex(defaultsSource, 'EXCLUDE_HOST_RE'),
     siteUiRevision: 0,
     currentTabId: null,
     currentHost: '',
@@ -1830,7 +1846,7 @@ function stringConst(source, name) {
 }
 
 function constRegex(source, name) {
-  const m = new RegExp(`const ${name} = (\\/.*\\/)([a-z]*);`).exec(source);
+  const m = new RegExp(`(?:const|var) ${name} = (\\/.*\\/)([a-z]*);`).exec(source);
   assert.ok(m, `${name} must be declared`);
   return new RegExp(m[1].slice(1, -1), m[2]);
 }
@@ -1850,6 +1866,21 @@ function extractFunction(source, name) {
     }
   }
   assert.fail(`function ${name} has unbalanced braces`);
+}
+
+// Source slices shared by the circuit-breaker tests: the constant block and
+// the alarm listener that resumes the breaker.
+function breakerConstants() {
+  const start = serviceWorker.indexOf('const BREAKER_THRESHOLD');
+  const end = serviceWorker.indexOf('let breakerFailures', start);
+  assert.ok(start >= 0 && end > start, 'breaker constants exist');
+  return serviceWorker.slice(start, end);
+}
+function breakerAlarmListener() {
+  const start = serviceWorker.indexOf('chrome.alarms?.onAlarm?.addListener');
+  const end = serviceWorker.indexOf('\n\nfunction readSuspended', start);
+  assert.ok(start >= 0 && end > start, 'breaker resume alarm listener exists');
+  return serviceWorker.slice(start, end);
 }
 
 // `name` may be a list: the listed functions share one sandbox, and the last
@@ -1927,7 +1958,7 @@ function createDomHarness() {
       walk(this);
       return out;
     }
-    appendChild(child) { this.children.push(child); return child; }
+    appendChild(child) { child.parentElement = this; this.children.push(child); return child; }
   }
 
   class HTMLImageElement extends Element {
@@ -2059,11 +2090,42 @@ test('every shipped script passes Node syntax checks', () => {
   }
 });
 
+test('service-worker best-effort alarm calls share sync and async error handling', () => {
+  const calls = [];
+  let rejectionsHandled = 0;
+  const rejected = {
+    catch(onRejected) {
+      rejectionsHandled++;
+      onRejected(new Error('alarm API rejected'));
+      return this;
+    }
+  };
+  const chrome = { alarms: {
+    create(...args) { calls.push(['create', ...args]); return rejected; },
+    clear(...args) { calls.push(['clear', ...args]); return rejected; },
+    throwNow() { throw new Error('synchronous alarm API failure'); }
+  } };
+  const alarmApi = functionFrom(serviceWorker, 'callAlarmApi', { chrome });
+
+  assert.doesNotThrow(() => alarmApi.fn('create', 'retry', { when: 123 }));
+  assert.doesNotThrow(() => alarmApi.fn('clear', 'retry'));
+  assert.doesNotThrow(() => alarmApi.fn('throwNow'));
+  assert.doesNotThrow(() => alarmApi.fn('missing'));
+  assert.deepEqual(calls, [
+    ['create', 'retry', { when: 123 }],
+    ['clear', 'retry']
+  ]);
+  assert.equal(rejectionsHandled, 2, 'both rejected alarm promises receive a rejection handler');
+
+  const unavailable = functionFrom(serviceWorker, 'callAlarmApi', { chrome: {} });
+  assert.doesNotThrow(() => unavailable.fn('create', 'retry', { when: 456 }));
+});
+
 test('popup exclusion removal normalizes separators without leaving empty tokens', () => {
   const helpers = ['parseDomains', 'removeDomainToken'].map(name => extractFunction(popupSource, name)).join('\n');
   const sandbox = {};
   vm.createContext(sandbox);
-  vm.runInContext(`${helpers}\nthis.removeToken = removeDomainToken;`, sandbox);
+  vm.runInContext(`${defaultsSource}\n${helpers}\nthis.removeToken = removeDomainToken;`, sandbox);
   assert.equal(sandbox.removeToken(',example.com,, CDN.example.net  ', 'example.com'), 'cdn.example.net');
   assert.equal(sandbox.removeToken('https://example.com/path,other.example', 'example.com'), 'other.example');
 });
@@ -2132,6 +2194,26 @@ test('redirect live: the DOM layer leaves ordinary URLs alone (no double proxyin
   const failed = new h.HTMLImageElement();
   failed.src = c;
   assert.equal(failed.getAttribute('src'), c);
+});
+
+test('a failure recorded by the MAIN world survives a later settings snapshot that does not list it', () => {
+  const h = createDomHarness();
+  const conflict = 'https://cdn.example/merge/a.jpg?w=40&quality=80';
+  h.publishSettings({ redirect: false });
+  // Proxy fails for an element this world armed itself (a JS-assigned conflict URL).
+  const img = new h.HTMLImageElement();
+  img.src = conflict;
+  const proxyUrl = img.getAttribute('src');
+  assertProxied(proxyUrl, conflict);
+  img.currentSrc = proxyUrl;
+  img.dispatchEvent({ type: 'error' });
+  // The isolated world publishes a snapshot that does not contain that failure.
+  h.publishSettings({ redirect: false, failed: [] });
+  // The known-failed URL must stay direct; it must not go back through the proxy.
+  const again = new h.HTMLImageElement();
+  again.src = conflict;
+  assert.equal(again.getAttribute('src'), conflict,
+    'a snapshot must merge into the failed set, not replace it');
 });
 
 test('before settings arrive only conflict URLs are held; ordinary URLs are never delayed', () => {
@@ -2410,7 +2492,7 @@ test('same-document fragment references stay local in DOM fallback and CSS retry
     buildProxyUrl: proxy,
     srcsetCache: new WeakMap(),
     document: { baseURI: 'https://page.example/' },
-    CSS_URL_RE: /url\(\s*(?:(['\"])(.*?)\1|([^)]*?))\s*\)/gi,
+    CSS_URL_RE: constRegex(prehook, 'CSS_URL_RE'),
     safeURL(value, base) { try { return new URL(value, base); } catch { return null; } },
     stripHash(value) { const u = new URL(value); u.hash = ''; return u.href; }
   };
@@ -2594,21 +2676,16 @@ test('a cancelled fallback timeout cannot restore a newer source on a recycled e
   assert.equal(image.getAttribute('src'), new URL(second).href, 'the current timeout restores its own original URL');
 });
 
-test('duplicated patterns stay in sync across prehook, content script and service worker', () => {
-  const grab = (src, name) => {
-    const m = new RegExp(`const ${name} = (\/.*\/)([a-z]*);`).exec(src);
-    assert.ok(m, `${name} present`);
-    return new RegExp(m[1].slice(1, -1), m[2]);
-  };
-  for (const name of ['SKIP_URL_RE', 'CONFLICT_RE']) {
-    assert.equal(grab(prehook, name).source, grab(content, name).source, `${name} prehook vs content`);
+test('shared URL patterns are declared once in defaults.js; prehook keeps MAIN-world copies that match', () => {
+  const sb = defaultsValues();
+  // Worker, content script and popup consume defaults.js and must not redeclare the patterns.
+  for (const [file, src] of [['service-worker.js', serviceWorker], ['content.js', content], ['popup.js', popupSource]]) {
+    for (const name of ['SKIP_PATTERN', 'CONFLICT_PATTERN', 'PRIVATE_HOST_PATTERNS', 'EXCLUDE_HOST_RE']) {
+      assert.doesNotMatch(src, new RegExp(`(?:const|var|let) ${name}\\s*=`), `${file} must not redeclare ${name}`);
+    }
   }
-  const sb = {};
-  vm.createContext(sb);
-  const consts = serviceWorker.slice(serviceWorker.indexOf('const SKIP_PATTERN'), serviceWorker.indexOf('const ALL_RULE_IDS'));
-  vm.runInContext(consts.replace(/^const /gm, 'var '), sb);
-  assert.equal(sb.SKIP_PATTERN, grab(prehook, 'SKIP_URL_RE').source);
-  assert.equal(sb.CONFLICT_PATTERN, grab(prehook, 'CONFLICT_RE').source);
+  assert.equal(constRegex(prehook, 'SKIP_URL_RE').source, new RegExp(sb.SKIP_PATTERN, 'i').source, 'prehook SKIP copy');
+  assert.equal(constRegex(prehook, 'CONFLICT_RE').source, new RegExp(sb.CONFLICT_PATTERN, 'i').source, 'prehook CONFLICT copy');
   const extractArray = (source, name) => {
     const m = new RegExp(`const ${name} = (\\[[\\s\\S]*?\\n\\s*\\]);`).exec(source);
     assert.ok(m, `${name} present`);
@@ -2617,15 +2694,14 @@ test('duplicated patterns stay in sync across prehook, content script and servic
     vm.runInContext(`this.value = ${m[1]}`, arrayContext);
     return JSON.stringify(arrayContext.value);
   };
-  assert.equal(extractArray(prehook, 'PRIVATE_HOST_PATTERNS'), extractArray(content, 'PRIVATE_HOST_PATTERNS'));
-  assert.equal(extractArray(prehook, 'PRIVATE_HOST_PATTERNS'), JSON.stringify(sb.PRIVATE_HOST_PATTERNS));
+  assert.equal(extractArray(prehook, 'PRIVATE_HOST_PATTERNS'), JSON.stringify(sb.PRIVATE_HOST_PATTERNS),
+    'prehook private-host copy matches defaults.js');
 });
 
 test('service worker: raw redirect target round-trips through the proxy contract; recovery mirrors getImageUrl', () => {
   const sb = { URL, decodeURIComponent };
   vm.createContext(sb);
-  const consts = serviceWorker.slice(serviceWorker.indexOf('const SKIP_PATTERN'), serviceWorker.indexOf('const ALL_RULE_IDS'));
-  vm.runInContext(consts.replace(/^const /gm, 'var ') + '\nvar configuredProxyOrigin = "https://proxy.example";\nvar PROXY_PARAMETER_RE = new RegExp(CONFLICT_PATTERN);\n' +
+  vm.runInContext(sharedPatternSource + '\nvar configuredProxyOrigin = "https://proxy.example";\nvar PROXY_PARAMETER_RE = new RegExp(CONFLICT_PATTERN);\n' +
     extractFunction(serviceWorker, 'redirectSubstitution') + '\n' + extractFunction(serviceWorker, 'originalFromProxyUrl') +
     '\nthis.rs = redirectSubstitution; this.orig = originalFromProxyUrl;', sb);
   const sub = sb.rs({ quality: 55, grayscale: true, maxWidth: 1024 }, 'https://proxy.example/api/index');
@@ -2664,11 +2740,11 @@ test('service worker never broadens CSP removal when response-header matching is
   const constantsStart = serviceWorker.indexOf('const RULE_ID_CSP');
   const constantsEnd = serviceWorker.indexOf('const ALL_RULE_IDS');
   const constantSource = serviceWorker.slice(constantsStart, constantsEnd);
-  const helpers = ['parseExcluded', 'usableProxyBase', 'redirectSubstitution', 'buildRules']
+  const helpers = ['redirectSubstitution', 'buildRules']
     .map(name => extractFunction(serviceWorker, name)).join('\n');
   const sandbox = { URL, Math, Set, PROXY_REQUEST_TYPES: ['image', 'object'] };
   vm.createContext(sandbox);
-  vm.runInContext(`${constantSource}\n${helpers}\nthis.__buildRules = buildRules;`, sandbox);
+  vm.runInContext(`${sharedPatternSource}\n${constantSource}\n${helpers}\nthis.__buildRules = buildRules;`, sandbox);
   const opts = { enabled: true, proxyBase: 'https://proxy.example/convert', saveData: true,
     quality: 60, grayscale: false, maxWidth: 768, excludeDomains: '' };
   const fallbackRules = sandbox.__buildRules(opts, true, false);
@@ -2700,7 +2776,7 @@ test('CSS fallback retries uppercase URL() references in stylesheet rules', () =
   const safeURL = (value, base) => { try { return new URL(value, base); } catch { return null; } };
   const stripHash = value => { const url = new URL(value); url.hash = ''; return url.href; };
   const sandbox = {
-    URL, Set, CSS_URL_RE: /url\(\s*(?:(['\"])(.*?)\1|([^)]*?))\s*\)/gi,
+    URL, Set, CSS_URL_RE: constRegex(prehook, 'CSS_URL_RE'),
     document: { baseURI: 'https://page.example/' },
     safeURL, stripHash
   };
@@ -2940,6 +3016,7 @@ test('fallback retry is not consumed when the DNR bypass update fails', async ()
   };
   vm.createContext(sandbox);
   vm.runInContext(`
+    ${sharedPatternSource}
     const PROXY_REQUEST_TYPES = ["image", "object"];
     const PRIORITY_BYPASS = 4;
     const BYPASS_BASE_ID = 100000;
@@ -2952,8 +3029,7 @@ test('fallback retry is not consumed when the DNR bypass update fails', async ()
     let bypassNextId = BYPASS_BASE_ID;
     let bypassChain = Promise.resolve();
     let configuredProxyOrigin = "https://proxy.example";
-    const CONFLICT_PATTERN = "&(?:quality|l|bw|jpeg|max_width)=";
-    const PROXY_PARAMETER_RE = new RegExp(CONFLICT_PATTERN);
+        const PROXY_PARAMETER_RE = new RegExp(CONFLICT_PATTERN);
     function bypassReady() { return Promise.resolve(true); }
     ${sources[0]}
     ${sources[1]}
@@ -3082,7 +3158,7 @@ test('closing a tab removes queued fallback work without cancelling other tabs',
 test('runtime-state storage writes stay ordered when publications overlap', async () => {
   const reads = [];
   const writes = [];
-  const runtimeHelpers = ['clearRuntimePublishRetry', 'scheduleRuntimePublishRetry', 'enqueueRuntimePublication', 'retryPendingRuntimePublication', 'publishRuntime']
+  const runtimeHelpers = ['callAlarmApi', 'clearRuntimePublishRetry', 'scheduleRuntimePublishRetry', 'enqueueRuntimePublication', 'retryPendingRuntimePublication', 'publishRuntime']
     .map(name => extractFunction(serviceWorker, name)).join('\n');
   const sandbox = {
     Promise,
@@ -3149,12 +3225,9 @@ test('runtime publication retries storage errors with an alarm and preserves pen
   const alarms = [];
   const clearedAlarms = [];
   let now = 100_000;
-  const runtimeHelpers = ['clearRuntimePublishRetry', 'scheduleRuntimePublishRetry', 'enqueueRuntimePublication', 'retryPendingRuntimePublication', 'publishRuntime']
+  const runtimeHelpers = ['callAlarmApi', 'clearRuntimePublishRetry', 'scheduleRuntimePublishRetry', 'enqueueRuntimePublication', 'retryPendingRuntimePublication', 'publishRuntime']
     .map(name => extractFunction(serviceWorker, name)).join('\n');
-  const alarmListenerSource = serviceWorker.slice(
-    serviceWorker.indexOf('chrome.alarms?.onAlarm?.addListener'),
-    serviceWorker.indexOf('\n\nfunction readSuspended')
-  );
+  const alarmListenerSource = breakerAlarmListener();
   const sandbox = {
     Promise,
     Date: { now: () => now },
@@ -3823,7 +3896,7 @@ test('prehook excludes domains with the same tokenizer as the other layers (any 
 test('proxy bases cannot predefine the reserved url query parameter', () => {
   const sb = { URL };
   vm.createContext(sb);
-  vm.runInContext(['usableProxyBase', 'setProxyOrigin'].map(n => extractFunction(serviceWorker, n)).join('\n') +
+  vm.runInContext(sharedPatternSource + '\n' + extractFunction(serviceWorker, 'setProxyOrigin') +
     '\nvar configuredProxyOrigin = "";\nthis.set = v => { setProxyOrigin(v); return configuredProxyOrigin; };', sb);
   assert.equal(sb.set('https://proxy.example/convert?token=abc'), 'https://proxy.example');
   assert.equal(sb.set('https://proxy.example/convert?url=stale'), '');
@@ -3842,7 +3915,7 @@ test('proxy bases cannot predefine the reserved url query parameter', () => {
     proxyConfig: null, proxyOrigin: '', proxyHost: ''
   };
   vm.createContext(contentSandbox);
-  vm.runInContext(`${extractFunction(content, 'updateProxyConfig')}\nthis.apply = updateProxyConfig;`, contentSandbox);
+  vm.runInContext(`${sharedPatternSource}\n${extractFunction(content, 'updateProxyConfig')}\nthis.apply = updateProxyConfig;`, contentSandbox);
   contentSandbox.apply(contentSandbox.opts);
   assert.equal(contentSandbox.proxyConfig.base, '', 'isolated-world fallback uses the same validation');
 
@@ -3856,7 +3929,7 @@ test('proxy bases cannot predefine the reserved url query parameter', () => {
 test('service worker only derives a proxy origin from http(s) proxy URLs', () => {
   const sb = { URL };
   vm.createContext(sb);
-  vm.runInContext(['usableProxyBase', 'setProxyOrigin'].map(n => extractFunction(serviceWorker, n)).join('\n') +
+  vm.runInContext(sharedPatternSource + '\n' + extractFunction(serviceWorker, 'setProxyOrigin') +
     '\nvar configuredProxyOrigin = "";\nthis.set = v => { setProxyOrigin(v); return configuredProxyOrigin; };', sb);
   assert.equal(sb.set('https://proxy.example/convert?k=1#frag'), 'https://proxy.example');
   assert.equal(sb.set('http://localhost:3000/api'), 'http://localhost:3000');
@@ -3922,20 +3995,14 @@ test('proxy byte headers reject malformed or unsafe integers and cap savings at 
 });
 
 test('conflict detection matches DNR casing and srcset restore normalizes proxy host', () => {
-  const grabConflict = source => {
-    const m = /const CONFLICT_RE = \/([^/]+)\/([a-z]*);/.exec(source);
-    assert.ok(m, 'CONFLICT_RE declaration present');
-    return { source: m[1], flags: m[2], re: new RegExp(m[1], m[2]) };
-  };
-  for (const source of [prehook, content]) {
-    const conflict = grabConflict(source);
-    assert.ok(conflict.flags.includes('i'), 'DOM conflict regex is case-insensitive like DNR regexFilter');
-    for (const parameter of ['quality', 'l', 'bw', 'jpeg', 'max_width']) {
-      assert.ok(
-        conflict.re.test(`https://cdn.example/image.jpg?x=1&${parameter.toUpperCase()}=50`),
-        `${parameter} conflict is detected case-insensitively`
-      );
-    }
+  const conflict = new RegExp(defaultsValues().CONFLICT_PATTERN, 'i');
+  assert.ok(conflict.flags.includes('i'), 'DNR conflict regex is case-insensitive');
+  assert.match(content, /const CONFLICT_RE = new RegExp\(CONFLICT_PATTERN, "i"\);/,
+    'content.js compiles the shared pattern case-insensitively');
+  assert.ok(constRegex(prehook, 'CONFLICT_RE').flags.includes('i'), 'prehook.js copy is case-insensitive');
+  for (const parameter of ['quality', 'l', 'bw', 'jpeg', 'max_width']) {
+    assert.ok(conflict.test(`https://cdn.example/image.jpg?x=1&${parameter.toUpperCase()}=50`),
+      `${parameter} conflict is detected case-insensitively`);
   }
 
   const uppercaseProxy = new URL('https://PROXY.example:8443/convert');
@@ -4014,10 +4081,7 @@ test('a successful proxy response without Content-Type is not counted or redunda
 });
 
 test('an HTTP error response resets earlier connection failures without opening the breaker', () => {
-  const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
-  const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
-  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart, 'breaker constants exist');
-  const constants = serviceWorker.slice(constantsStart, constantsEnd);
+  const constants = breakerConstants();
   let now = 50_000;
   const stored = {};
   const alarms = [];
@@ -4042,7 +4106,8 @@ test('an HTTP error response resets earlier connection failures without opening 
     refreshRules() { refreshes++; }
   };
   vm.createContext(sandbox);
-  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\nlet breakerStateRevision = 0;\nlet breakerStorageInFlight = false;\n${extractFunction(serviceWorker, 'noteProxyResponse')}\n${extractFunction(serviceWorker, 'persistBreakerDeadline')}\n${extractFunction(serviceWorker, 'scheduleBreakerResume')}\n${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}\n${extractFunction(serviceWorker, 'handleProxyCompleted')}\nthis.api = { fail: noteGlobalProxyFailure, completed: handleProxyCompleted };`, sandbox);
+  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\nlet breakerStateRevision = 0;\nlet breakerStorageInFlight = false;\n${extractFunction(serviceWorker, 'noteProxyResponse')}\n${extractFunction(serviceWorker, 'persistBreakerDeadline')}\n${extractFunction(serviceWorker, 'callAlarmApi')}
+${extractFunction(serviceWorker, 'scheduleBreakerResume')}\n${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}\n${extractFunction(serviceWorker, 'handleProxyCompleted')}\nthis.api = { fail: noteGlobalProxyFailure, completed: handleProxyCompleted };`, sandbox);
 
   sandbox.api.fail();
   now += 1_000;
@@ -4131,14 +4196,8 @@ test('only recognized transport and DNS proxy errors count toward the breaker', 
 });
 
 test('service worker opens the breaker after two failures inside 10 seconds and auto-resumes after 40 seconds', () => {
-  const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
-  const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
-  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart, 'breaker constants exist');
-  const constants = serviceWorker.slice(constantsStart, constantsEnd);
-  const alarmStart = serviceWorker.indexOf('chrome.alarms?.onAlarm?.addListener');
-  const alarmEnd = serviceWorker.indexOf('\n\nfunction readSuspended', alarmStart);
-  assert.ok(alarmStart >= 0 && alarmEnd > alarmStart, 'breaker resume alarm listener exists');
-  const alarmListener = serviceWorker.slice(alarmStart, alarmEnd);
+  const constants = breakerConstants();
+  const alarmListener = breakerAlarmListener();
 
   let now = 1_000_000;
   const stored = {};
@@ -4163,7 +4222,8 @@ test('service worker opens the breaker after two failures inside 10 seconds and 
     refreshRules() { refreshes++; }
   };
   vm.createContext(sandbox);
-  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\nlet breakerStateRevision = 0;\nlet breakerStorageInFlight = false;\n${extractFunction(serviceWorker, 'noteProxyResponse')}\n${extractFunction(serviceWorker, 'persistBreakerDeadline')}\n${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}\n${extractFunction(serviceWorker, 'scheduleBreakerResume')}\n${extractFunction(serviceWorker, 'resumeBreakerIfExpired')}\n${alarmListener}\nthis.api = { fail: noteGlobalProxyFailure, response: noteProxyResponse };`, sandbox);
+  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\nlet breakerStateRevision = 0;\nlet breakerStorageInFlight = false;\n${extractFunction(serviceWorker, 'noteProxyResponse')}\n${extractFunction(serviceWorker, 'persistBreakerDeadline')}\n${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}\n${extractFunction(serviceWorker, 'callAlarmApi')}
+${extractFunction(serviceWorker, 'scheduleBreakerResume')}\n${extractFunction(serviceWorker, 'resumeBreakerIfExpired')}\n${alarmListener}\nthis.api = { fail: noteGlobalProxyFailure, response: noteProxyResponse };`, sandbox);
 
   sandbox.api.fail();
   assert.equal(Object.keys(stored).length, 0, 'one failure does not open the breaker');
@@ -4216,10 +4276,7 @@ test('service worker opens the breaker after two failures inside 10 seconds and 
 });
 
 test('overlapping breaker openings serialize storage writes and preserve the latest deadline', () => {
-  const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
-  const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
-  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart, 'breaker constants exist');
-  const constants = serviceWorker.slice(constantsStart, constantsEnd);
+  const constants = breakerConstants();
   let now = 200_000;
   const stored = {};
   const writes = [];
@@ -4243,7 +4300,8 @@ test('overlapping breaker openings serialize storage writes and preserve the lat
     let breakerFallbackUntil = 0;
     let breakerStateRevision = 0;
     let breakerStorageInFlight = false;
-    ${extractFunction(serviceWorker, 'scheduleBreakerResume')}
+    ${extractFunction(serviceWorker, 'callAlarmApi')}
+${extractFunction(serviceWorker, 'scheduleBreakerResume')}
     ${extractFunction(serviceWorker, 'persistBreakerDeadline')}
     ${extractFunction(serviceWorker, 'noteGlobalProxyFailure')}
     this.fail = noteGlobalProxyFailure;
@@ -4290,10 +4348,7 @@ test('overlapping breaker openings serialize storage writes and preserve the lat
 });
 
 test('a new cooldown waits for an in-flight expiry removal before persisting its deadline', () => {
-  const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
-  const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
-  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart, 'breaker constants exist');
-  const constants = serviceWorker.slice(constantsStart, constantsEnd);
+  const constants = breakerConstants();
   let now = 300_000;
   const stored = { bhSuspendedUntil: 250_000 };
   const alarms = [];
@@ -4326,6 +4381,7 @@ test('a new cooldown waits for an in-flight expiry removal before persisting its
     let breakerStateRevision = 0;
     let breakerStorageInFlight = false;
     let breakerReadRetryDelay = 1000;
+    ${extractFunction(serviceWorker, 'callAlarmApi')}
     ${extractFunction(serviceWorker, 'scheduleBreakerResume')}
     ${extractFunction(serviceWorker, 'persistBreakerDeadline')}
     ${extractFunction(serviceWorker, 'scheduleBreakerReadRetry')}
@@ -4366,16 +4422,11 @@ test('a new cooldown waits for an in-flight expiry removal before persisting its
 });
 
 test('an unreadable breaker state disables proxying and retries rule refresh with backoff', () => {
-  const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
-  const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
-  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart, 'breaker constants exist');
-  const constants = serviceWorker.slice(constantsStart, constantsEnd);
+  const constants = breakerConstants();
+  const alarmApiFunction = extractFunction(serviceWorker, 'callAlarmApi');
   const retryFunction = extractFunction(serviceWorker, 'scheduleBreakerReadRetry');
   const readFunction = extractFunction(serviceWorker, 'readSuspended');
-  const listenerStart = serviceWorker.indexOf('chrome.alarms?.onAlarm?.addListener');
-  const listenerEnd = serviceWorker.indexOf('\n\nfunction readSuspended', listenerStart);
-  assert.ok(listenerStart >= 0 && listenerEnd > listenerStart, 'breaker alarm listener exists');
-  const listener = serviceWorker.slice(listenerStart, listenerEnd);
+  const listener = breakerAlarmListener();
 
   let now = 5000;
   let readFails = true;
@@ -4400,7 +4451,7 @@ test('an unreadable breaker state disables proxying and retries rule refresh wit
     refreshRules() { refreshes++; }
   };
   vm.createContext(sandbox);
-  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\nlet breakerStateRevision = 0;\nlet breakerReadRetryDelay = 1000;\n${retryFunction}\n${readFunction}\n${listener}\nthis.read = readSuspended;`, sandbox);
+  vm.runInContext(`const SETTINGS_READ_RETRY_ALARM = 'bh-settings-read-retry';\n${constants}\nlet breakerFailures = [];\nlet breakerFallbackUntil = 0;\nlet breakerStateRevision = 0;\nlet breakerReadRetryDelay = 1000;\n${alarmApiFunction}\n${retryFunction}\n${readFunction}\n${listener}\nthis.read = readSuspended;`, sandbox);
 
   let suspended = false;
   sandbox.read(value => { suspended = value; });
@@ -4435,16 +4486,11 @@ test('an unreadable breaker state disables proxying and retries rule refresh wit
 });
 
 test('a failed session-storage breaker write still suspends redirects until the cooldown expires', () => {
-  const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
-  const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
-  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart, 'breaker constants exist');
-  const constants = serviceWorker.slice(constantsStart, constantsEnd);
+  const constants = breakerConstants();
+  const alarmApiFunction = extractFunction(serviceWorker, 'callAlarmApi');
   const retryFunction = extractFunction(serviceWorker, 'scheduleBreakerReadRetry');
   const readFunction = extractFunction(serviceWorker, 'readSuspended');
-  const alarmStart = serviceWorker.indexOf('chrome.alarms?.onAlarm?.addListener');
-  const alarmEnd = serviceWorker.indexOf('\n\nfunction readSuspended', alarmStart);
-  assert.ok(alarmStart >= 0 && alarmEnd > alarmStart, 'breaker alarm listener exists');
-  const alarmListener = serviceWorker.slice(alarmStart, alarmEnd);
+  const alarmListener = breakerAlarmListener();
 
   let now = 90_000;
   const alarms = [];
@@ -4483,6 +4529,7 @@ test('a failed session-storage breaker write still suspends redirects until the 
     let breakerStateRevision = 0;
     let breakerStorageInFlight = false;
     let breakerReadRetryDelay = 1000;
+    ${alarmApiFunction}
     ${retryFunction}
     ${readFunction}
     ${extractFunction(serviceWorker, 'scheduleBreakerResume')}
@@ -4538,10 +4585,7 @@ test('a failed session-storage breaker write still suspends redirects until the 
 });
 
 test('a breaker opened during an asynchronous suspension read invalidates the stale result', () => {
-  const constantsStart = serviceWorker.indexOf('const BREAKER_THRESHOLD');
-  const constantsEnd = serviceWorker.indexOf('let breakerFailures', constantsStart);
-  assert.ok(constantsStart >= 0 && constantsEnd > constantsStart, 'breaker constants exist');
-  const constants = serviceWorker.slice(constantsStart, constantsEnd);
+  const constants = breakerConstants();
   let now = 100_000;
   const stored = {};
   const alarms = [];
@@ -4571,6 +4615,7 @@ test('a breaker opened during an asynchronous suspension read invalidates the st
     let breakerStateRevision = 0;
     let breakerStorageInFlight = false;
     let breakerReadRetryDelay = 1000;
+    ${extractFunction(serviceWorker, 'callAlarmApi')}
     ${extractFunction(serviceWorker, 'scheduleBreakerReadRetry')}
     ${extractFunction(serviceWorker, 'scheduleBreakerResume')}
     ${extractFunction(serviceWorker, 'persistBreakerDeadline')}
@@ -4599,7 +4644,7 @@ test('a breaker opened during an asynchronous suspension read invalidates the st
 test('breaker resume scheduling consumes rejected Promise results from the alarms API', () => {
   let handled = false;
   let created = null;
-  const harness = functionFrom(serviceWorker, 'scheduleBreakerResume', {
+  const harness = functionFrom(serviceWorker, ['callAlarmApi', 'scheduleBreakerResume'], {
     BREAKER_ALARM: 'bh-breaker-resume',
     chrome: { alarms: { create(name, info) {
       created = { name, ...info };
@@ -4867,7 +4912,8 @@ test('popup removes every overlapping exclusion entry that covers the current si
     const state = { excludeDomains };
     const harness = functionFrom(popupSource,
       ['parseDomains', 'findExcludedDomain', 'removeDomainToken', 'toggleSiteExclusion'], {
-        EXCLUDE_HOST_RE: constRegex(popupSource, 'EXCLUDE_HOST_RE'),
+        EXCLUDE_HOST_RE: constRegex(defaultsSource, 'EXCLUDE_HOST_RE'),
+        normalizeDomainToken: defaultsValues().normalizeDomainToken,
         currentIsWeb: true, currentHost: host, siteUiRevision: 1,
         settingsRevision, state, popupStorageWriteInProgress: false,
         setPopupStorageBusy() {}, DEFAULTS: { excludeDomains: '' },
@@ -4958,7 +5004,6 @@ test('options: a typed custom quality or width replaces the preset highlight eve
       tabs: {}
     }
   };
-  const defaultsSource = fs.readFileSync(path.join(ROOT, 'defaults.js'), 'utf8');
   vm.createContext(sandbox);
   vm.runInContext(`${defaultsSource}\n${optionsSource}`, sandbox);
   await new Promise(resolve => setTimeout(resolve, 5)); // let the startup load settle
@@ -5099,4 +5144,152 @@ test('options Save and Reset reload only the tab that opened Settings, never a g
   ({ fn } = functionFrom(optionsSource, 'reloadCurrentPage', { openerTabId: 7, chrome }));
   await fn();
   assert.deepEqual(calls, [['get', 7]], 'a closed opener is looked up once and nothing else is queried or reloaded');
+});
+
+
+test('prehook scans a nested node once: a descendant of another added node is not re-scanned', () => {
+  const h = createDomHarness();
+  const container = new h.Element('div');
+  const child = new h.HTMLImageElement();
+  const conflictUrl = 'https://cdn.example/nested.jpg?w=40&quality=80';
+  child._attrs.set('src', conflictUrl); // conflict URL: held until settings arrive
+  container.appendChild(child);
+  let childScans = 0;
+  const nativeQuery = child.querySelectorAll;
+  child.querySelectorAll = function (selector) { childScans++; return nativeQuery.call(this, selector); };
+
+  const observer = h.observers.find(o => !o.disconnected);
+  assert.ok(observer, 'prehook registers its mutation observer');
+  // One batch: the subtree root and one of its descendants.
+  observer.callback([{ type: 'childList', addedNodes: [container, child] }]);
+
+  assert.equal(childScans, 0, 'the descendant is covered by its added ancestor and not scanned again');
+  assert.equal(child.getAttribute('src'), null, 'the held conflict URL is still held through the ancestor scan');
+  h.publishSettings();
+  assertProxied(child.getAttribute('src'), conflictUrl);
+});
+
+test('prehook bounds its shadow-root WeakRef list while proxying is idle', () => {
+  const pruneSource = extractFunction(prehook, 'pruneShadowRefs');
+  class FakeRef {
+    constructor(target) { this.target = target; }
+    deref() { return this.target.alive ? this.target : undefined; }
+  }
+  const sandbox = { shadowRefs: [], shadowRefsPruneAt: 256 };
+  vm.createContext(sandbox);
+  vm.runInContext(`${pruneSource}\nthis.prune = pruneShadowRefs;`, sandbox);
+
+  for (let i = 0; i < 300; i++) sandbox.shadowRefs.push(new FakeRef({ alive: i % 3 === 0 }));
+  sandbox.prune();
+  assert.equal(sandbox.shadowRefs.length, 100, 'discarded roots are removed from the list');
+  assert.ok(sandbox.shadowRefs.every(ref => ref.deref()), 'only live roots remain');
+  assert.equal(sandbox.shadowRefsPruneAt, 256, 'the next prune waits until the live list has doubled');
+
+  assert.match(prehook, /if \(shadowRefs\.length >= shadowRefsPruneAt\) pruneShadowRefs\(\);/,
+    'observeShadowRoot prunes once the list reaches its amortized threshold');
+});
+
+test('service worker icon: a storage-change value is applied without a read, and a newer change supersedes an older read', () => {
+  const reads = [];
+  const icons = [];
+  const sandbox = {
+    DEFAULTS: { enabled: true },
+    ICONS_ON: { 16: 'on.png' },
+    ICONS_OFF: { 16: 'off.png' },
+    iconRevision: 0,
+    chrome: {
+      runtime: { lastError: null },
+      storage: { sync: { get(_query, callback) { reads.push(callback); } } },
+      action: { setIcon(value) { icons.push(JSON.parse(JSON.stringify(value.path))); } }
+    },
+    scheduleSettingsReadRetry() {}
+  };
+  const update = functionFrom(serviceWorker, 'updateIcon', sandbox);
+
+  update.fn(false);
+  assert.equal(reads.length, 0, 'the change event value is applied with no storage read');
+  assert.deepEqual(icons.at(-1), { 16: 'off.png' });
+
+  update.fn();                  // a read starts and is still in flight
+  update.fn(true);              // a newer change arrives first
+  reads[0]({ enabled: false }); // the older read must not overwrite it
+  assert.deepEqual(icons.at(-1), { 16: 'on.png' });
+  assert.equal(icons.length, 2, 'the stale read sets no icon');
+
+  update.fn(null);              // a null setting uses the shared default
+  assert.deepEqual(icons.at(-1), { 16: 'on.png' });
+  assert.equal(reads.length, 1, 'only the initial read touched storage');
+});
+
+test('browser mock server converts rejected upstream proxy requests into HTTP 500 responses', async () => {
+  const harness = createBrowserTestServer({ pagesDir: path.join(ROOT, 'tests', 'browser', 'pages') });
+  await new Promise((resolve, reject) => {
+    harness.server.once('error', reject);
+    harness.server.listen(0, '127.0.0.1', resolve);
+  });
+
+  const port = harness.server.address().port;
+  const originalRequest = http.request;
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  let client;
+  process.on('unhandledRejection', onUnhandled);
+  http.request = () => {
+    const request = new EventEmitter();
+    request.end = () => setImmediate(() => request.emit('error', new Error('simulated upstream failure')));
+    return request;
+  };
+
+  try {
+    const originalUrl = `http://cdn.test:${port}/img/mock-server.png`;
+    const response = await new Promise((resolve, reject) => {
+      client = net.connect(port, '127.0.0.1');
+      let raw = '';
+      client.setTimeout(3000, () => client.destroy(new Error('mock server did not finish the response')));
+      client.on('connect', () => client.write(
+        `GET /api/index?url=${encodeURIComponent(originalUrl)} HTTP/1.1\r\n` +
+        `Host: proxy.test:${port}\r\nConnection: close\r\n\r\n`
+      ));
+      client.on('data', chunk => { raw += chunk.toString(); });
+      client.on('end', () => resolve(raw));
+      client.on('error', reject);
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(response, /^HTTP\/1\.1 500\b/m);
+    assert.match(response, /simulated upstream failure/);
+    assert.deepEqual(unhandled, [], 'the rejected upstream promise is handled by the request route');
+  } finally {
+    http.request = originalRequest;
+    process.removeListener('unhandledRejection', onUnhandled);
+    client?.destroy();
+    if (harness.server.listening) {
+      await new Promise((resolve, reject) => harness.server.close(error => error ? reject(error) : resolve()));
+    }
+  }
+});
+
+
+test('favicon exemption covers favicon files only, never photos inside favicon-named folders', () => {
+  const h = createDomHarness();
+  h.publishSettings({ redirect: false });
+  // Photos whose path merely contains the word "favicon" must still be proxied.
+  for (const url of [
+    'https://shop.example/favicons-gallery/photo-12.jpg',
+    'https://news.example/faviconsale/banner.jpg',
+    'https://photos.example/albums/favicon-hike/IMG_0042.jpg'
+  ]) {
+    const img = new h.HTMLImageElement();
+    img.src = url;
+    assertProxied(img.getAttribute('src'), url);
+  }
+  // Favicon files and vector/icon formats stay on the direct path.
+  for (const url of [
+    'https://cdn.example/favicon.ico',
+    'https://cdn.example/img/favicon-32.png?v=2',
+    'https://cdn.example/logo.svg'
+  ]) {
+    const img = new h.HTMLImageElement();
+    img.src = url;
+    assert.equal(img.getAttribute('src'), url, `${url} must stay direct`);
+  }
 });
