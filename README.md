@@ -30,8 +30,10 @@ Only strictly detected raster types count as images for statistics:
 | TIFF | `image/tiff` |
 | JPEG XL | `image/jxl` |
 
-Favicons, `.ico` and `.svg` files, excluded domains and private-network hosts
-are never proxied.
+A favicon is a URL whose last path segment starts with `favicon` (for example
+`/favicon.ico` or `/img/favicon-32.png`). Favicon files, `.ico` and `.svg` files,
+excluded domains and private-network hosts are never proxied. A photo inside a
+folder whose name starts with `favicon` is still proxied.
 
 ## How it works
 
@@ -86,9 +88,13 @@ for `<img>`/`<source>` setters and parser insertions, image preloads and inline
 CSSOM-generated images, SVG `<image>`, video posters or `<object>`/`<embed>`.
 Full coverage needs the DNR rules to install.
 
-`prehook.js` and `content.js` keep small URL-classification and parsing helpers
-in sync by hand, because the two worlds cannot share a runtime. The simulation
-suite checks their shared patterns and exercises the srcset parser in both.
+The URL-classification patterns (favicons, conflict parameters, private hosts and
+the exclusion rule) are declared once, in `defaults.js`. The service worker, the
+isolated content script and the popup all load that file. `prehook.js` runs in the
+page's MAIN world, where those names would be visible to the page, so it keeps
+copies of the patterns and of the srcset parser instead. The simulation suite
+checks each copy against `defaults.js` and checks that both DOM layers parse srcsets
+the same way.
 
 **Lazy loading.** While compression is active, the isolated-world script sets
 `loading="lazy"` on `<img>` elements that have no `loading` attribute, and the
@@ -133,6 +139,9 @@ accessible rule.
   is mapped back first, so a retry cannot go through the proxy again.
 - An element is guarded per URL, not permanently. If a page reuses an image node
   for a different source, the stale fallback state is cleared in both worlds.
+- The failed-URL set in each world only grows for the lifetime of a document. A settings
+  snapshot from the other world is merged into it, never used to replace it, so a failure
+  recorded in one world is not forgotten.
 - If `src` is set after `srcset` (a common lazy-loader order), the original
   `srcset` is kept, so a failed restore never puts proxy URLs back into it.
 
@@ -219,12 +228,16 @@ is not retried because of it.
 ## Tests
 
 CI runs on Node.js 24. Use Node.js 24 for release-equivalent local test runs.
-The latest local audit (2026-12-13) used Node.js 22.23.5: all 123 simulation
-tests passed, and the version 0.3.0 package build passed its ZIP integrity
-check. The real-browser suite was not run: no Chrome for Testing build was
-available and `playwright-core` was not installed, so Node reported it as
-skipped. Pass test files explicitly, because Node 21+ no longer accepts a bare
-`tests/` directory.
+The simulation suite (130 tests) passed on Node.js 22.24.0 for version 0.3.1: 130 passed,
+zero failed and zero skipped. It includes a regression test for the favicon exemption and
+the browser mock-server check that rejected upstream requests become HTTP 500 responses.
+All shipped JavaScript passed syntax checks, and the build produced the 0.3.1 package.
+The real-browser suite was not run for this release. Chrome for Testing is not installed
+in the review environment and network access was unavailable, so Playwright could not
+download it. A skipped suite is not a passing result; CI installs Playwright and Chrome
+for Testing and must run it before release.
+Pass test files explicitly, because Node 21+ no longer accepts a bare `tests/`
+directory.
 
 ```sh
 # Simulation and unit tests (no browser needed)
@@ -291,6 +304,8 @@ CHROME_PATH=/path/to/chrome-for-testing-or-chromium \
   them directly because the bypass rule already exists.
 - Browser-internal pages, the Web Store and other extensions' pages are never
   touched by Chrome.
+- A URL longer than about 1,900 characters cannot get a per-tab bypass rule. If its
+  proxy response fails, the image is not retried directly and may stay broken.
 
 ## Build
 

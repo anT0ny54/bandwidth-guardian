@@ -131,7 +131,8 @@
   // Only plain hostnames take part in exclusion (see EXCLUDE_HOST_RE in
   // service-worker.js). Invalid entries are dropped here too, so this layer and
   // the network rules never disagree about a site.
-  // KEEP IN SYNC with EXCLUDE_HOST_RE in service-worker.js / content.js / popup.js.
+  // KEEP IN SYNC with EXCLUDE_HOST_RE and normalizeDomainToken in defaults.js
+  // (not loadable in the MAIN world).
   const EXCLUDE_HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
   const toDomainSet = text => new Set(
     String(text || "").split(/[,\s]+/)
@@ -139,8 +140,8 @@
       .filter(s => EXCLUDE_HOST_RE.test(s))
   );
 
-  const SKIP_URL_RE = /favicon|\.(?:ico|svg)(?:[?#]|$)/i;
-  // Keep these URL patterns in sync with PRIVATE_HOST_PATTERNS in service-worker.js.
+  const SKIP_URL_RE = /\/favicon[^\/?#]*(?:[?#]|$)|\.(?:ico|svg)(?:[?#]|$)/i;
+  // Keep these URL patterns in sync with PRIVATE_HOST_PATTERNS in defaults.js.
   // The DOM fallback must never send private/intranet URLs to a public proxy.
   const PRIVATE_HOST_PATTERNS = [
     "^https?://(?:localhost|[^/?#:]*\\.localhost|[^/?#:]*\\.local|[^/?#:.\\[]+)(?::[0-9]+)?(?:[/?#]|$)",
@@ -150,7 +151,7 @@
   const PRIVATE_HOST_RE = PRIVATE_HOST_PATTERNS.map(pattern => new RegExp(pattern, "i"));
   const isPrivateHttpUrl = absolute => PRIVATE_HOST_RE.some(pattern => pattern.test(absolute));
   // URLs the raw-URL redirect cannot carry (KEEP IN SYNC with CONFLICT_PATTERN
-  // in service-worker.js and PROXY_PARAMETER in bandwidth-hero-proxy2).
+  // in defaults.js and PROXY_PARAMETER in bandwidth-hero-proxy2).
   const CONFLICT_RE = /&(?:quality|l|bw|jpeg|max_width)=/i;
   const CSS_URL_RE = /url\(\s*(?:(['"])(.*?)\1|([^)]*?))\s*\)/gi;
   const INLINE_STYLE_SELECTOR = "[style*='url(' i]";
@@ -297,7 +298,7 @@
     let base = String(opts.proxyBase || "").trim();
     try {
       const parsed = new URL(base);
-      // KEEP IN SYNC with usableProxyBase() in service-worker.js: a trailing
+      // KEEP IN SYNC with usableProxyBase() in defaults.js: a trailing
       // empty "?" survives in href and would make the separator emit "?&…".
       if (!/^https?:$/.test(parsed.protocol) || parsed.searchParams.has("url")) base = "";
       else { parsed.hash = ""; base = parsed.href.endsWith("?") ? parsed.href.slice(0, -1) : parsed.href; }
@@ -316,7 +317,11 @@
     proxyUrlCache.clear();
     pageExcluded = excludedHost(pageHost);
     redirectLive = next.redirect !== false;
-    failedUrls = new Set(Array.isArray(next.failed) ? next.failed : []);
+    // Merge, never replace. This world records failures itself (armProxyFallback,
+    // retryFailed), and the isolated world's snapshot can lack some of them. A
+    // replacement would forget those failures, so a later setter could proxy the
+    // same URL again. The set only grows for the lifetime of the document.
+    if (Array.isArray(next.failed)) for (const url of next.failed) markUrlFailed(url);
     suspended = !!next.suspended;
     ready = true;
     active = !!opts.enabled && !!proxyConfig.base && !pageExcluded && !suspended;
@@ -529,7 +534,8 @@
     if (isConfiguredProxyUrl(absolute) || SKIP_URL_RE.test(absolute)) return true;
     const u = safeURL(absolute);
     if (!u || isPrivateHttpUrl(absolute)) return true;
-    if (failedUrls.size) { const h = u.hash; u.hash = ""; const bad = failedUrls.has(u.href); u.hash = h; if (bad) return true; }
+    // Failed URLs are recorded without a fragment; `u` is a local copy, so drop it here.
+    if (failedUrls.size) { u.hash = ""; if (failedUrls.has(u.href)) return true; }
     return excludedHost(u.hostname);
   }
 
@@ -957,10 +963,23 @@
     try { root.querySelectorAll(INLINE_STYLE_SELECTOR).forEach(processInlineStyle); } catch {}
   }
 
+  // Drop WeakRefs to roots the page has discarded. Without this the list grows for
+  // the life of the document on pages that keep creating shadow roots, because
+  // scanKnownShadowInlineStyles() prunes only while proxying is active.
+  let shadowRefsPruneAt = 256;
+  function pruneShadowRefs() {
+    let live = 0;
+    for (const ref of shadowRefs) if (ref.deref()) shadowRefs[live++] = ref;
+    shadowRefs.length = live;
+    // Amortized: the next prune waits until the live list has doubled.
+    shadowRefsPruneAt = Math.max(256, live * 2);
+  }
+
   function observeShadowRoot(root) {
     if (!root || observedShadowRoots.has(root)) return;
     try {
       observedShadowRoots.add(root);
+      if (shadowRefs.length >= shadowRefsPruneAt) pruneShadowRefs();
       shadowRefs.push(new WeakRef(root));
       preloadObserver.observe(root, DOM_OBSERVER_OPTIONS);
       processInlineStyles(root);
@@ -994,27 +1013,33 @@
 
   preloadObserver = new MutationObserver(mutations => {
     if (destroyed) return;
+    const added = new Set();
     for (const m of mutations) {
       if (m.type === "attributes") {
         if (!(ready && !active) && m.attributeName === "style") processInlineStyle(m.target);
-        continue;
+      } else if (m.type === "childList") {
+        m.addedNodes.forEach(n => { if (n.nodeType === 1) added.add(n); });
       }
-      if (m.type !== "childList") continue;
-      m.addedNodes.forEach(n => {
-        if (n.nodeType !== 1) return;
-        // Keep discovering roots even while proxying is disabled: they may
-        // become active later without another host insertion.
-        observeNestedShadowRoots(n);
-        if (ready && !active) return;
-        processParserImage(n);
-        processInlineStyle(n);
-        if (n instanceof HTMLLinkElement) processPreloadLink(n);
-        if (n.querySelectorAll) {
-          n.querySelectorAll("img,source").forEach(processParserImage);
-          n.querySelectorAll('link[rel~="preload"]').forEach(processPreloadLink);
-          n.querySelectorAll(INLINE_STYLE_SELECTOR).forEach(processInlineStyle);
-        }
-      });
+    }
+    // A batch often adds a subtree and also some of its descendants. Each
+    // top-most added node already covers its descendants with the queries below,
+    // so a nested node is skipped instead of being scanned once per ancestor.
+    for (const n of added) {
+      let nested = false;
+      for (let p = n.parentElement; p && !nested; p = p.parentElement) nested = added.has(p);
+      if (nested) continue;
+      // Keep discovering roots even while proxying is disabled: they may
+      // become active later without another host insertion.
+      observeNestedShadowRoots(n);
+      if (ready && !active) continue;
+      processParserImage(n);
+      processInlineStyle(n);
+      if (n instanceof HTMLLinkElement) processPreloadLink(n);
+      if (n.querySelectorAll) {
+        n.querySelectorAll("img,source").forEach(processParserImage);
+        n.querySelectorAll('link[rel~="preload"]').forEach(processPreloadLink);
+        n.querySelectorAll(INLINE_STYLE_SELECTOR).forEach(processInlineStyle);
+      }
     }
   });
   preloadObserver.observe(document, DOM_OBSERVER_OPTIONS);

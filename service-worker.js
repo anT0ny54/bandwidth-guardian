@@ -56,27 +56,9 @@ const PRIORITY_PROXY    = 3;
 const PRIORITY_BYPASS   = 4;   // session rules (per-tab fallback)
 const PRIORITY_HEADERS  = 10;
 
-// KEEP IN SYNC with SKIP_URL_RE in prehook.js / content.js.
-const SKIP_PATTERN = "favicon|\\.(?:ico|svg)(?:[?#]|$)";
-// KEEP IN SYNC with CONFLICT_RE in prehook.js / content.js and with
-// PROXY_PARAMETER in bandwidth-hero-proxy2 functions/index.js.
-const CONFLICT_PATTERN = "&(?:quality|l|bw|jpeg|max_width)=";
-// A plain hostname (labels of letters, digits and inner hyphens). Every layer
-// that reads excludeDomains uses this same rule, so the network rules, the DOM
-// layers and the popup agree on which entries are honored.
-// KEEP IN SYNC with EXCLUDE_HOST_RE in prehook.js / content.js / popup.js.
-const EXCLUDE_HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
-// Hosts a public proxy cannot (and must not) reach: bandwidth-hero-proxy2
-// rejects them with 403, so redirecting them would only add a failed round
-// trip and leak intranet URLs. localhost, *.localhost, *.local, single-label
-// names (http://nas/), IPv4 loopback/RFC 1918/link-local, IPv6 loopback/ULA/
-// link-local literals.
-const PRIVATE_HOST_PATTERNS = [
-  // Split in three: one combined regex exceeds the 2KB RE2 memory limit.
-  "^https?://(?:localhost|[^/?#:]*\\.localhost|[^/?#:]*\\.local|[^/?#:.\\[]+)(?::[0-9]+)?(?:[/?#]|$)",
-  "^https?://(?:127|10|192\\.168|172\\.(?:1[6-9]|2[0-9]|3[01])|169\\.254)\\.[0-9.]+(?::[0-9]+)?(?:[/?#]|$)",
-  "^https?://\\[(?:::1|f[cd][0-9a-f]*:[0-9a-f:]*|fe[89ab][0-9a-f]:[0-9a-f:%.a-z]*|::ffff:(?:7f[0-9a-f]{2}|a[0-9a-f]{2}|c0a8|ac1[0-9a-f]|a9fe):[0-9a-f]{1,4})\\](?::[0-9]+)?(?:[/?#]|$)"
-];
+// SKIP_PATTERN, CONFLICT_PATTERN, PRIVATE_HOST_PATTERNS and EXCLUDE_HOST_RE come
+// from defaults.js, shared with content.js and the extension pages, together with
+// excludedHostsFrom() and usableProxyBase().
 // <object>/<embed> are only redirected when the URL clearly names one of the
 // strictly supported raster types — documents/plugins must never be proxied.
 const OBJECT_IMAGE_PATTERN = "^https?://[^?#]*\\.(?:jpe?g|png|webp|gif|tiff?|jxl)(?:[?#]|$)";
@@ -137,13 +119,20 @@ function refreshRules() {
 // Chrome alarms provide a bounded retry after transient storage failures.
 const SETTINGS_READ_RETRY_ALARM = "bh-settings-read-retry";
 const SETTINGS_READ_RETRY_DELAY_MS = 30000; // Chrome's minimum alarm interval
-function scheduleSettingsReadRetry() {
+
+// Chrome alarm calls can throw synchronously or reject their returned Promise.
+// Keep that compatibility handling in one place for every best-effort alarm.
+function callAlarmApi(method, ...args) {
   try {
-    const created = chrome.alarms?.create(SETTINGS_READ_RETRY_ALARM, {
-      when: Date.now() + SETTINGS_READ_RETRY_DELAY_MS
-    });
-    if (created && typeof created.catch === "function") created.catch(() => {});
+    const result = chrome.alarms?.[method]?.(...args);
+    if (result && typeof result.catch === "function") result.catch(() => {});
   } catch {}
+}
+
+function scheduleSettingsReadRetry() {
+  callAlarmApi("create", SETTINGS_READ_RETRY_ALARM, {
+    when: Date.now() + SETTINGS_READ_RETRY_DELAY_MS
+  });
 }
 
 // ── Local settings mirror ─────────────────────────────────────────────────────
@@ -255,15 +244,31 @@ chrome.storage.onChanged.addListener((changes, area) => {
   // B1: proxyBase gates the CSP rule, so rule refresh must trigger on it too.
   // The redirect rule embeds quality/grayscale/maxWidth, so those refresh too.
   refreshRules();
-  if ("enabled" in changes) updateIcon();
+  if ("enabled" in changes) updateIcon(changes.enabled.newValue);
 });
 
 // ── Extension icon ────────────────────────────────────────────────────────────
 const ICONS_ON  = { 16: "icons/icon-16.png", 32: "icons/icon-32.png", 48: "icons/icon-48.png", 128: "icons/icon-128.png" };
 const ICONS_OFF = { 16: "icons/icon-16-disabled.png", 32: "icons/icon-32-disabled.png", 48: "icons/icon-48-disabled.png", 128: "icons/icon-128-disabled.png" };
 let iconRevision = 0;
-function updateIcon() {
+// Pass the value from a storage.onChanged event when there is one: the event
+// already carries the committed setting, so storage need not be read again.
+// Without an argument the setting is read from sync storage. Either way a newer
+// call supersedes any read still in flight.
+function updateIcon(enabledValue) {
   const revision = ++iconRevision;
+  const apply = enabled => {
+    if (!chrome.action || typeof chrome.action.setIcon !== "function") return;
+    try {
+      const maybePromise = chrome.action.setIcon({ path: enabled ? ICONS_ON : ICONS_OFF });
+      if (maybePromise && typeof maybePromise.catch === "function") maybePromise.catch(() => {});
+    } catch {}
+  };
+  // A removed or null setting means the shared default, as everywhere else.
+  if (enabledValue !== undefined) {
+    apply(!!(enabledValue ?? DEFAULTS.enabled));
+    return;
+  }
   try {
     chrome.storage.sync.get({ enabled: DEFAULTS.enabled }, d => {
       if (revision !== iconRevision) return;
@@ -271,11 +276,7 @@ function updateIcon() {
         scheduleSettingsReadRetry();
         return;
       }
-      if (!chrome.action || typeof chrome.action.setIcon !== "function") return;
-      try {
-        const maybePromise = chrome.action.setIcon({ path: d.enabled ? ICONS_ON : ICONS_OFF });
-        if (maybePromise && typeof maybePromise.catch === "function") maybePromise.catch(() => {});
-      } catch {}
+      apply(!!(d.enabled ?? DEFAULTS.enabled));
     });
   } catch { scheduleSettingsReadRetry(); }
 }
@@ -1169,10 +1170,7 @@ let breakerReadRetryDelay = 1000;
 function scheduleBreakerReadRetry() {
   const delay = breakerReadRetryDelay;
   breakerReadRetryDelay = Math.min(delay * 2, 30000);
-  try {
-    const created = chrome.alarms?.create(BREAKER_READ_RETRY_ALARM, { when: Date.now() + delay });
-    if (created && typeof created.catch === "function") created.catch(() => {});
-  } catch {}
+  callAlarmApi("create", BREAKER_READ_RETRY_ALARM, { when: Date.now() + delay });
 }
 
 // Persist one deadline at a time. If another cooldown opens while a write is
@@ -1227,10 +1225,7 @@ function noteGlobalProxyFailure() {
   persistBreakerDeadline();
 }
 function scheduleBreakerResume(when) {
-  try {
-    const created = chrome.alarms?.create(BREAKER_ALARM, { when });
-    if (created && typeof created.catch === "function") created.catch(() => {});
-  } catch {}
+  callAlarmApi("create", BREAKER_ALARM, { when });
 }
 function resumeBreakerIfExpired() {
   const readRevision = breakerStateRevision;
@@ -1310,10 +1305,7 @@ function readSuspended(cb) {
     chrome.storage.session.get({ bhSuspendedUntil: 0 }, d => {
       if (chrome.runtime?.lastError) { unavailable(); return; }
       breakerReadRetryDelay = 1000;
-      try {
-        const cleared = chrome.alarms?.clear(BREAKER_READ_RETRY_ALARM);
-        if (cleared && typeof cleared.catch === "function") cleared.catch(() => {});
-      } catch {}
+      callAlarmApi("clear", BREAKER_READ_RETRY_ALARM);
       if (stale()) { cb(true); return; }
       const now = Date.now();
       const storedUntil = Number(d?.bhSuspendedUntil) || 0;
@@ -1340,27 +1332,6 @@ function readSuspended(cb) {
 }
 
 // ── DNR rules ─────────────────────────────────────────────────────────────────
-function parseExcluded(text) {
-  // DNR rejects the whole update on an invalid domain — pass only valid hosts.
-  var excluded = String(text || "").split(/[,\s]+/)
-    .map(function(s) { return s.toLowerCase().replace(/^https?:\/\//, "").split("/")[0].replace(/\.$/, ""); })
-    .filter(function(s) { return EXCLUDE_HOST_RE.test(s); });
-  return Array.from(new Set(excluded));
-}
-
-// Returns the validated proxy base (no fragment) or "" when unusable.
-function usableProxyBase(proxyBase) {
-  try {
-    const u = new URL(String(proxyBase || "").trim());
-    if (!/^https?:$/.test(u.protocol) || u.searchParams.has("url")) return "";
-    u.hash = "";
-    // A trailing empty "?" survives in href and would make the separator
-    // logic emit "?&jpeg=0…" — normalize it away.
-    const href = u.href;
-    return href.endsWith("?") ? href.slice(0, -1) : href;
-  } catch { return ""; }
-}
-
 // Raw-URL redirect target. The proxy parameters come FIRST and url= LAST, so
 // the proxy reads the original URL verbatim to the end of the query string.
 // Exported shape (KEEP IN SYNC with tests): base[?|&]jpeg=0&bw=N&quality=N[&max_width=N]&url=\0
@@ -1375,7 +1346,7 @@ function redirectSubstitution(opts, base) {
 }
 
 function buildRules(opts, noHeaderMatch, suspended) {
-  var excludedDomains = parseExcluded(opts.excludeDomains);
+  var excludedDomains = excludedHostsFrom(opts.excludeDomains);
   var addRules = [];
   var base = usableProxyBase(opts.proxyBase);
   var proxyOk = !!base;
@@ -1482,10 +1453,7 @@ const RUNTIME_PUBLISH_RETRY_MAX_DELAY_MS = 10 * 60 * 1000;
 let runtimePublishRetryDelay = RUNTIME_PUBLISH_RETRY_INITIAL_DELAY_MS;
 
 function clearRuntimePublishRetry(resetBackoff = false) {
-  try {
-    const cleared = chrome.alarms?.clear(RUNTIME_PUBLISH_RETRY_ALARM);
-    if (cleared && typeof cleared.catch === "function") cleared.catch(() => {});
-  } catch {}
+  callAlarmApi("clear", RUNTIME_PUBLISH_RETRY_ALARM);
   if (resetBackoff) runtimePublishRetryDelay = RUNTIME_PUBLISH_RETRY_INITIAL_DELAY_MS;
 }
 
@@ -1493,10 +1461,7 @@ function scheduleRuntimePublishRetry(revision) {
   if (revision !== runtimePublishRevision || !pendingRuntime) return;
   const delay = runtimePublishRetryDelay;
   runtimePublishRetryDelay = Math.min(delay * 2, RUNTIME_PUBLISH_RETRY_MAX_DELAY_MS);
-  try {
-    const created = chrome.alarms?.create(RUNTIME_PUBLISH_RETRY_ALARM, { when: Date.now() + delay });
-    if (created && typeof created.catch === "function") created.catch(() => {});
-  } catch {}
+  callAlarmApi("create", RUNTIME_PUBLISH_RETRY_ALARM, { when: Date.now() + delay });
 }
 
 function enqueueRuntimePublication(next) {

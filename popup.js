@@ -1,9 +1,7 @@
 const $ = id => document.getElementById(id);
 
-// Only plain hostnames can be excluded. KEEP IN SYNC with EXCLUDE_HOST_RE in
-// service-worker.js, prehook.js and content.js: the popup must not report a
-// site as excluded when the network layer would still compress it.
-const EXCLUDE_HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
+// EXCLUDE_HOST_RE (defaults.js) decides which hosts can be excluded. The popup
+// must not report a site as excluded when the network layer would still compress it.
 
 const enabledEl   = $("enabled");
 const grayscaleEl = $("grayscale");
@@ -41,11 +39,9 @@ function markSettingsRevision(key) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+// Keeps invalid tokens on purpose: removing one entry must not drop the others.
 function parseDomains(text) {
-  return String(text || "")
-    .split(/[,\s]+/)
-    .map(s => s.toLowerCase().replace(/^https?:\/\//, "").split("/")[0].replace(/\.$/, ""))
-    .filter(Boolean);
+  return String(text || "").split(/[,\s]+/).map(normalizeDomainToken).filter(Boolean);
 }
 
 function findExcludedDomain(host, domains) {
@@ -346,5 +342,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (!changed) return;
   applyUI(state);
-  if ("excludeDomains" in changes || "enabled" in changes || "proxyBase" in changes) loadSiteUI(state);
+  // The site card reads only excludeDomains (and the active tab), so other changes
+  // do not need another tab lookup.
+  if ("excludeDomains" in changes) loadSiteUI(state);
 });

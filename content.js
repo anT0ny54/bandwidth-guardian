@@ -65,20 +65,14 @@
   }
 
 
-  // Favicons, .ico and .svg are never proxied.
-  const SKIP_URL_RE = /favicon|\.(?:ico|svg)(?:[?#]|$)/i;
-  // Keep these URL patterns in sync with PRIVATE_HOST_PATTERNS in service-worker.js.
-  // The DOM fallback must never send private/intranet URLs to a public proxy.
-  const PRIVATE_HOST_PATTERNS = [
-    "^https?://(?:localhost|[^/?#:]*\\.localhost|[^/?#:]*\\.local|[^/?#:.\\[]+)(?::[0-9]+)?(?:[/?#]|$)",
-    "^https?://(?:127|10|192\\.168|172\\.(?:1[6-9]|2[0-9]|3[01])|169\\.254)\\.[0-9.]+(?::[0-9]+)?(?:[/?#]|$)",
-    "^https?://\\[(?:::1|f[cd][0-9a-f]*:[0-9a-f:]*|fe[89ab][0-9a-f]:[0-9a-f:%.a-z]*|::ffff:(?:7f[0-9a-f]{2}|a[0-9a-f]{2}|c0a8|ac1[0-9a-f]|a9fe):[0-9a-f]{1,4})\\](?::[0-9]+)?(?:[/?#]|$)"
-  ];
+  // Patterns shared with service-worker.js and the extension pages come from
+  // defaults.js. Favicons, .ico and .svg are never proxied; the DOM fallback must
+  // never send private/intranet URLs to a public proxy; CONFLICT_RE marks URLs the
+  // raw-URL redirect cannot carry.
+  const SKIP_URL_RE = new RegExp(SKIP_PATTERN, "i");
   const PRIVATE_HOST_RE = PRIVATE_HOST_PATTERNS.map(pattern => new RegExp(pattern, "i"));
   const isPrivateHttpUrl = absolute => PRIVATE_HOST_RE.some(pattern => pattern.test(absolute));
-  // URLs the raw-URL network redirect cannot carry. KEEP IN SYNC with prehook.js
-  // and CONFLICT_PATTERN in service-worker.js.
-  const CONFLICT_RE = /&(?:quality|l|bw|jpeg|max_width)=/i;
+  const CONFLICT_RE = new RegExp(CONFLICT_PATTERN, "i");
 
   // Known lazy-loader attributes. These are signals only: their values are
   // never changed or proxied directly. The loader's eventual src/srcset write
@@ -155,18 +149,6 @@
     srcsetCache = new WeakMap();
   }
 
-  // Only plain hostnames take part in exclusion. KEEP IN SYNC with EXCLUDE_HOST_RE
-  // in service-worker.js / prehook.js / popup.js, so the DOM layer and the
-  // network rules agree on every entry.
-  const EXCLUDE_HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
-  function domainSet(text) {
-    return new Set(
-      String(text || "").split(/[,\s]+/)
-        .map(s => s.toLowerCase().replace(/^https?:\/\//, "").split("/")[0].replace(/\.$/, ""))
-        .filter(s => EXCLUDE_HOST_RE.test(s))
-    );
-  }
-
   function excludedHost(host) {
     let h = String(host || "").toLowerCase().replace(/\.$/, "");
     while (h) {
@@ -197,20 +179,12 @@
 
   function updateProxyConfig(next) {
     opts = next;
-    let base = String(opts.proxyBase || "").trim();
-    let parsed = null;
-    try {
-      parsed = new URL(base);
-      // KEEP IN SYNC with usableProxyBase() in service-worker.js: a trailing
-      // empty "?" survives in href and would make the separator emit "?&…".
-      if (!/^https?:$/.test(parsed.protocol) || parsed.searchParams.has("url")) { base = ""; parsed = null; }
-      else { parsed.hash = ""; base = parsed.href.endsWith("?") ? parsed.href.slice(0, -1) : parsed.href; }
-    } catch { base = ""; parsed = null; }
+    const base = usableProxyBase(opts.proxyBase);
     const quality = Math.max(1, Math.min(100, Number(opts.quality ?? 60) || 60));
     const maxWidth = Number(opts.maxWidth) || 0;
     proxyConfig = { base, sep: base.includes("?") ? "&" : "?", quality,
       maxWidth: maxWidth > 0 ? maxWidth : 0, grayscale: !!opts.grayscale };
-    // The validated URL above already yields origin/host — no second parse.
+    const parsed = base ? new URL(base) : null;
     proxyOrigin = parsed ? parsed.origin : "";
     proxyHost = parsed ? parsed.host.toLowerCase() : "";
   }
@@ -220,7 +194,7 @@
     updateProxyConfig(next);
     srcsetCache = new WeakMap();
     proxyUrlCache.clear();
-    excludedDomains = domainSet(opts.excludeDomains);
+    excludedDomains = new Set(excludedHostsFrom(opts.excludeDomains));
     pageExcluded = excludedHost(pageHost);
     active = !!opts.enabled && !!proxyConfig.base && !pageExcluded && !runtime.suspended;
     if (destroyed) return;
@@ -659,8 +633,9 @@
         childList:       true,
         subtree:         true,
         attributes:      true,
-        // href/rel/as are observed by the MAIN-world prehook for page-driven
-        // preload changes; parser-created links arrive via childList. Lazy
+        // Preload links: prehook intercepts href through its setter and
+        // setAttribute patches and observes rel/as/type/imagesrcset itself;
+        // parser-created links arrive via childList. Lazy
         // attributes are not rewritten: actual src/srcset promotion is caught
         // by the prehook when the loader activates the image.
         attributeFilter: ["src", "srcset", "style"]
