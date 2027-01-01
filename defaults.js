@@ -13,10 +13,14 @@ var DEFAULTS = Object.freeze({
   excludeDomains:  "",
 });
 
+// Cache the frozen settings shape once: this comparison runs on every settings
+// publication, and DEFAULTS cannot gain or lose keys at runtime.
+var DEFAULT_KEYS = Object.freeze(Object.keys(DEFAULTS));
+
 // True when two settings objects agree on every key in DEFAULTS. Used by the
 // worker and the isolated content script to skip redundant re-applies.
 function sameOpts(a, b) {
-  return !!a && !!b && Object.keys(DEFAULTS).every(k => a[k] === b[k]);
+  return !!a && !!b && DEFAULT_KEYS.every(k => a[k] === b[k]);
 }
 
 // ── Shared URL and host patterns ──────────────────────────────────────────────

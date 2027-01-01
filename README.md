@@ -37,8 +37,11 @@ folder whose name starts with `favicon` is still proxied.
 
 ## How it works
 
-Interception has two layers. Each image request is rewritten exactly once, and
-before Chrome starts it.
+Interception has two layers. The network layer rewrites eligible requests inside
+Chrome's network stack. The MAIN-world layer intercepts JavaScript-set URLs
+synchronously; parser-created conflict URLs are discovered after insertion and
+may start one direct request before the DOM observer rewrites them (see
+[Known limits](#known-limits)).
 
 **1. Network layer (primary): `service-worker.js`.** A declarativeNetRequest
 redirect rule sends image requests (resource type `image`, plus `object` requests
@@ -228,14 +231,17 @@ is not retried because of it.
 ## Tests
 
 CI runs on Node.js 24. Use Node.js 24 for release-equivalent local test runs.
-The simulation suite (130 tests) passed on Node.js 22.24.0 for version 0.3.1: 130 passed,
-zero failed and zero skipped. It includes a regression test for the favicon exemption and
-the browser mock-server check that rejected upstream requests become HTTP 500 responses.
-All shipped JavaScript passed syntax checks, and the build produced the 0.3.1 package.
-The real-browser suite was not run for this release. Chrome for Testing is not installed
-in the review environment and network access was unavailable, so Playwright could not
-download it. A skipped suite is not a passing result; CI installs Playwright and Chrome
-for Testing and must run it before release.
+The simulation suite (131 tests) passed on Node.js 22.16.0 in the maintenance review:
+131 passed, zero failed and zero skipped. It includes the favicon exemption regression,
+settings/storage race coverage, and the browser mock-server check that rejected upstream
+requests become HTTP 500 responses. The 2027-01-02 full-tree audit re-read all 42 project
+files in the merged original, v2 and v4 tree. It removed an unused `windowListeners` map
+from the simulation harness; no shipped functions, assets or fixtures were safely removable,
+and no runtime changes were justified. MAIN-world and isolated-world copies remain necessary.
+The real-browser suite was not run: Chromium 144 is
+installed in the review environment, but `playwright-core` is unavailable. Node correctly
+skips that suite when the Playwright dependency is missing. A skipped suite is not a
+passing result; CI installs Playwright and Chrome for Testing and must run it before release.
 Pass test files explicitly, because Node 21+ no longer accepts a bare `tests/`
 directory.
 
@@ -295,7 +301,9 @@ CHROME_PATH=/path/to/chrome-for-testing-or-chromium \
 - Same-origin images become cross-origin through the proxy. A canvas that draws
   them without `crossorigin` is tainted for `getImageData()` and `toDataURL()`.
 - Conflict URLs are proxied by the DOM layer only through supported DOM attributes
-  and inline `style` attributes. URLs in stylesheet CSSOM rules that match a conflict
+  and inline `style` attributes. A parser-created conflict URL can begin one direct
+  original-host request before the mutation observer rewrites it; JavaScript-set URLs
+  are intercepted synchronously. URLs in stylesheet CSSOM rules that match a conflict
   parameter still load directly.
 - If DNR rules cannot be installed, coverage is best-effort. It does not include
   every network-only mechanism.

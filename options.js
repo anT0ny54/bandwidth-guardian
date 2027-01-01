@@ -122,15 +122,7 @@ function fmtBytes(n) {
   return n + " B";
 }
 
-// The extension appends its own `url=` query parameter to every proxy URL.
-// A pre-existing `url` parameter would be ambiguous to the proxy's parser.
-function isValidProxyBase(value) {
-  try {
-    const parsed = new URL(value);
-    return (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      !parsed.searchParams.has("url");
-  } catch { return false; }
-}
+// Proxy URL validation and normalization are shared through defaults.js.
 
 // Save and Reset reload only the tab that opened Settings (README "Settings").
 // Without a live http(s) opener there is nothing to reload: never guess another
@@ -382,7 +374,7 @@ async function save() {
     // B3: an empty proxyBase is allowed — it means "proxying disabled". Validate
     // only when a value was entered, so quality/width/exclusions are savable
     // without a proxy and the proxy can actually be cleared.
-    if (proxyBase !== "" && !isValidProxyBase(proxyBase)) {
+    if (proxyBase !== "" && !usableProxyBase(proxyBase)) {
       proxyBaseEl.classList.add("invalid");
       showToast("Use a valid http(s) proxy URL without a ?url= parameter", "err");
       proxyBaseEl.focus();
@@ -464,8 +456,8 @@ async function save() {
 
 async function testProxy() {
   if (testProxyInProgress || resetInProgress) return;
-  const url = (proxyBaseEl.value || "").trim();
-  if (!isValidProxyBase(url)) {
+  const url = usableProxyBase(proxyBaseEl.value);
+  if (!url) {
     showToast("Enter a valid http(s) proxy URL without a ?url= parameter", "err");
     return;
   }
