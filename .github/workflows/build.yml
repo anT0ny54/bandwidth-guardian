@@ -82,6 +82,9 @@ jobs:
           name: bandwidth-guardian-${{ steps.package.outputs.version }}
           path: dist/bandwidth-guardian-${{ steps.package.outputs.version }}.zip
           if-no-files-found: error
+          # Re-running the build job reuses the same artifact name; without this,
+          # upload-artifact v4 fails because an artifact with that name already exists.
+          overwrite: true
           retention-days: 30
 
   release:
