@@ -129,7 +129,17 @@ PY
 
 find "$STAGING" -type d -exec chmod 755 {} +
 find "$STAGING" -type f -exec chmod 644 {} +
-find "$STAGING" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+# Fix every staged entry's mtime to the source epoch. Python is already required
+# above, and `touch -d @EPOCH` is GNU-only: BSD/macOS touch rejects it, so the
+# build could not run there. One Python pass also replaces a find per entry.
+python3 - "$STAGING" "$SOURCE_DATE_EPOCH" <<'PY'
+import os, sys
+root, epoch = sys.argv[1], int(sys.argv[2])
+os.utime(root, (epoch, epoch))
+for dirpath, dirnames, filenames in os.walk(root):
+    for name in dirnames + filenames:
+        os.utime(os.path.join(dirpath, name), (epoch, epoch))
+PY
 rm -f "$ZIPFILE"
 (
   cd "$STAGING"
@@ -155,4 +165,6 @@ fi
 
 echo "Built: $ZIPFILE"
 echo "Version: $VERSION"
-echo "SHA256: $(sha256sum "$ZIPFILE" | awk '{print $1}')"
+# Hash with Python: sha256sum is not installed by default on macOS/BSD.
+SHA256="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$ZIPFILE")"
+echo "SHA256: $SHA256"

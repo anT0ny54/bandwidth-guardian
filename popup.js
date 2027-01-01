@@ -115,7 +115,9 @@ function applyUI(d) {
 function updateEnabledUI(enabled) {
   ctrlCard.classList.toggle("card-dim", !enabled);
   // B17: an empty proxyBase (the default install) means nothing can compress.
-  const noProxy = !String(state.proxyBase || "").trim();
+  // The worker and content scripts use usableProxyBase(), so the popup must too:
+  // a malformed value (non-http(s), or carrying its own url= parameter) compresses nothing.
+  const noProxy = !usableProxyBase(state.proxyBase);
   headerSub.textContent = !enabled ? "Disabled" : noProxy ? "No proxy" : "Active";
   statusState.classList.toggle("active", enabled && !noProxy);
   statusText.textContent = !enabled
@@ -271,7 +273,7 @@ async function toggleSiteExclusion() {
     markSettingsRevision("excludeDomains");
     const readRevision = settingsRevision.excludeDomains;
     let d;
-    try { d = await chrome.storage.sync.get(DEFAULTS); }
+    try { d = await chrome.storage.sync.get({ excludeDomains: DEFAULTS.excludeDomains }); }
     catch {
       showStorageError("Could not load site exclusions");
       return;
@@ -297,7 +299,11 @@ async function toggleSiteExclusion() {
       covering = findExcludedDomain(host, parseDomains(next));
     }
     if (!wasExcluded) {
-      next = raw.trim() ? raw.replace(/[\s,]*$/, "") + "\n" + host : host;
+      // Trim separators at both ends. Trailing-only trimming let a stored value
+      // of just commas, or one with a leading separator, write an empty first
+      // entry (for example "\nexample.com") back to storage.
+      const kept = raw.replace(/^[\s,]+|[\s,]+$/g, "");
+      next = kept ? kept + "\n" + host : host;
     }
     try { await chrome.storage.sync.set({ excludeDomains: next }); }
     catch {

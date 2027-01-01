@@ -355,7 +355,11 @@ async function save() {
     // Read the baseline first. Cross-page storage events can update untouched
     // controls while this request is pending, so sample the controls afterwards.
     let current;
-    try { current = await chrome.storage.sync.get(DEFAULTS); }
+    try {
+      current = await chrome.storage.sync.get({
+        proxyBase: "", quality: DEFAULTS.quality, maxWidth: DEFAULTS.maxWidth, excludeDomains: ""
+      });
+    }
     catch {
       showToast("Could not read saved settings", "err");
       return;

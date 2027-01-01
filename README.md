@@ -169,7 +169,7 @@ alarm survives worker restarts.
 |---|---|---|
 | `enabled` | `true` | Master switch for compression |
 | `saveData` | `true` | Sends `Save-Data: on`; applies even when compression is off |
-| `proxyBase` | `""` | HTTP(S) proxy URL. It must not already contain a `url` query parameter. Empty means no proxy, so nothing is compressed. |
+| `proxyBase` | `""` | HTTP(S) proxy URL. It must not already contain a `url` query parameter. Empty means no proxy, so nothing is compressed. The popup reports compression as inactive for any value that is not usable, using the same rule as the network layer. |
 | `quality` | `60` | 1–100 |
 | `grayscale` | `true` | Server-side grayscale (`bw=1`) |
 | `maxWidth` | `768` | `0` means no limit |
@@ -231,17 +231,12 @@ is not retried because of it.
 ## Tests
 
 CI runs on Node.js 24. Use Node.js 24 for release-equivalent local test runs.
-The simulation suite (131 tests) passed on Node.js 22.16.0 in the maintenance review:
-131 passed, zero failed and zero skipped. It includes the favicon exemption regression,
-settings/storage race coverage, and the browser mock-server check that rejected upstream
-requests become HTTP 500 responses. The 2027-01-02 full-tree audit re-read all 42 project
-files in the merged original, v2 and v4 tree. It removed an unused `windowListeners` map
-from the simulation harness; no shipped functions, assets or fixtures were safely removable,
-and no runtime changes were justified. MAIN-world and isolated-world copies remain necessary.
-The real-browser suite was not run: Chromium 144 is
-installed in the review environment, but `playwright-core` is unavailable. Node correctly
-skips that suite when the Playwright dependency is missing. A skipped suite is not a
-passing result; CI installs Playwright and Chrome for Testing and must run it before release.
+
+The simulation suite needs no browser. The real-browser suite needs both `playwright-core`
+and a Chrome for Testing or Chromium executable. Without both, Node reports it as skipped,
+and **a skipped suite is not a passing result**. Per-release verification results are
+recorded in [`CHANGELOG.md`](CHANGELOG.md).
+
 Pass test files explicitly, because Node 21+ no longer accepts a bare `tests/`
 directory.
 
@@ -286,7 +281,8 @@ CHROME_PATH=/path/to/chrome-for-testing-or-chromium \
   before running it.
 - The browser harness removes Playwright's default `--disable-extensions` switch.
   Without that, Chromium starts without the extension. Use Chrome for Testing or
-  Chromium. Branded Chrome ignores the extension-loading flag.
+  Chromium. Branded Chrome ignores the extension-loading flag. When the test process
+  runs as root, it adds `--no-sandbox`; ordinary user runs keep Chromium's sandbox.
 - Each browser run uses a temporary profile and removes it on teardown, even if
   an assertion or shutdown fails.
 
@@ -329,11 +325,16 @@ with UTC encoding, so the same source produces identical bytes on any machine.
 Use `bash ./build.sh` when extracting a source archive that does not keep Unix
 executable bits.
 
+The build needs `bash`, `python3`, `node` (for the syntax check), `zip` and `unzip`. It runs on
+Linux and on macOS/BSD: timestamps and the SHA-256 are computed with Python, not GNU `touch`
+or `sha256sum`.
+
 **Releases.** `.github/workflows/build.yml` runs the tests and builds the package
 for pull requests and pushes to `main`. A push to `main` (or a manual dispatch
 from `main`) also publishes a GitHub release for the manifest version. A release
 that already exists gets its asset replaced. Pull requests and other branches
 never create or replace a release.
+Re-running the build job replaces its Actions artifact rather than failing on the existing name.
 
 **Versioning.** The version is read from `manifest.json` by `build.sh`, and it
 names the ZIP, the Actions artifact and the release tag. To publish a new version,
