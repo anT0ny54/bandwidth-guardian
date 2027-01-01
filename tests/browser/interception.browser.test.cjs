@@ -2,7 +2,7 @@
 // Real-browser interception suite.
 //
 //   npm i --no-save playwright-core          # once
-//   CHROME_PATH=/path/to/chrome-for-testing node --test tests/browser/
+//   CHROME_PATH=/path/to/chrome-for-testing node --test tests/browser/interception.browser.test.cjs
 //
 // Chrome for Testing (or Chromium) is required: branded Chrome ignores
 // --load-extension. Set BHP2_DIR to a bandwidth-hero-proxy2 checkout to make
@@ -21,8 +21,11 @@ const { createServer } = require('./server.cjs');
 let chromium;
 try { ({ chromium } = require('playwright-core')); } catch {}
 const CHROME = process.env.CHROME_PATH || '';
-const SKIP = !chromium || !CHROME || !fs.existsSync(CHROME)
-  ? 'needs playwright-core and CHROME_PATH (Chrome for Testing / Chromium)' : false;
+const missingBrowserDependencies = [];
+if (!chromium) missingBrowserDependencies.push('playwright-core');
+if (!CHROME || !fs.existsSync(CHROME)) missingBrowserDependencies.push('CHROME_PATH (Chrome for Testing / Chromium)');
+const SKIP = missingBrowserDependencies.length
+  ? `requires ${missingBrowserDependencies.join(' and ')}` : false;
 
 const EXT = path.resolve(__dirname, '..', '..');
 const PORT = Number(process.env.BH_TEST_PORT || 8089);
@@ -150,14 +153,18 @@ test.describe('Bandwidth Guardian in Chrome', { skip: SKIP }, () => {
     srv = createServer({ pagesDir: path.join(__dirname, 'pages') });
     await new Promise(r => srv.server.listen(PORT, '127.0.0.1', r));
     profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bh-profile-'));
+    const launchArgs = ['--headless=new', `--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`,
+      '--host-resolver-rules=MAP *.test 127.0.0.1, MAP intranet 127.0.0.1, MAP *.local 127.0.0.1', '--no-first-run', '--no-default-browser-check'];
+    // Chromium refuses to start as root unless its sandbox is explicitly disabled.
+    // The browser uses only this suite's local mock pages and a temporary profile.
+    if (typeof process.getuid === 'function' && process.getuid() === 0) launchArgs.unshift('--no-sandbox');
     ctx = await chromium.launchPersistentContext(profileDir, {
       executablePath: CHROME,
       headless: true,
       // Playwright disables extensions by default. Remove that default switch
       // so the explicit unpacked-extension flags below can take effect.
       ignoreDefaultArgs: ['--disable-extensions'],
-      args: ['--headless=new', `--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`,
-        '--host-resolver-rules=MAP *.test 127.0.0.1, MAP intranet 127.0.0.1, MAP *.local 127.0.0.1', '--no-first-run', '--no-default-browser-check']
+      args: launchArgs
     });
     sw = ctx.serviceWorkers()[0] || await ctx.waitForEvent('serviceworker');
     await setSettings(BASE_SETTINGS);

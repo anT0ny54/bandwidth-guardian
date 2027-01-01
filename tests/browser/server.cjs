@@ -140,11 +140,14 @@ function createServer({ pagesDir }) {
       return res.end(fs.readFileSync(file, 'utf8').replace(/__PORT__/g, String(server.address().port)));
     }
     if (p.startsWith('/css/')) {
-      // /css/<name>.css?bg=<url>[&bg2=<url>] → a stylesheet with url() rules
+      // /css/<name>.css?sel=<selector>&bg=<url>[&bg2=<url>] → one rule whose
+      // background-image lists each given url() in order. bg2 is the second
+      // layer (a relative URL in the css.html fixtures); absent values are skipped.
       res.setHeader('content-type', 'text/css');
-      const bg = u.searchParams.get('bg'); const bg2 = u.searchParams.get('bg2');
       const sel = u.searchParams.get('sel') || '.xbg';
-      return res.end(`${sel}{width:40px;height:30px;background-image:url("${bg}")${bg2 ? `, url(${bg2})` : ''}}`);
+      const layers = ['bg', 'bg2'].map(name => u.searchParams.get(name)).filter(Boolean)
+        .map(url => `url("${url}")`);
+      return res.end(`${sel}{width:40px;height:30px;background-image:${layers.join(',') || 'none'}}`);
     }
     if (p.endsWith('.svg')) {
       res.setHeader('content-type', 'image/svg+xml');
@@ -188,7 +191,6 @@ function createServer({ pagesDir }) {
     if (!url) { res.setHeader('content-type', 'text/plain'); return res.end('bandwidth-hero-proxy'); }
     if (url.includes('proxyfail')) { res.statusCode = 500; res.setHeader('content-type', 'text/plain'); return res.end('Processing failure'); }
     if (url.includes('proxy403')) { res.statusCode = 403; res.setHeader('content-type', 'text/plain'); return res.end('Forbidden'); }
-    if (url.includes('proxy503')) { res.statusCode = 503; res.setHeader('content-type', 'text/plain'); return res.end('Sharp unavailable'); }
     let target;
     try { target = new URL(url); } catch { res.statusCode = 400; return res.end('bad url'); }
     // Fetch the upstream image through this same server (Host header routing).
@@ -200,7 +202,7 @@ function createServer({ pagesDir }) {
     const chunks = []; for await (const c of upstream) chunks.push(c);
     const body = Buffer.concat(chunks);
     res.statusCode = upstream.statusCode;
-    const ct = u.searchParams.get('force_type') || (target.searchParams.get('as') === 'avif' ? 'image/avif' : upstream.headers['content-type'] || 'application/octet-stream');
+    const ct = target.searchParams.get('as') === 'avif' ? 'image/avif' : upstream.headers['content-type'] || 'application/octet-stream';
     res.setHeader('content-type', ct);
     res.setHeader('x-bh-original-size', String(body.length * 2));
     res.setHeader('x-bh-compressed-size', String(body.length));
