@@ -5312,3 +5312,42 @@ test('favicon exemption covers favicon files only, never photos inside favicon-n
     assert.equal(img.getAttribute('src'), url, `${url} must stay direct`);
   }
 });
+
+test('popup exclusion write never stores an empty leading entry', async () => {
+  const run = async (excludeDomains, host) => {
+    let written = null;
+    const settingsRevision = {};
+    const state = { excludeDomains };
+    const harness = functionFrom(popupSource,
+      ['parseDomains', 'findExcludedDomain', 'removeDomainToken', 'toggleSiteExclusion'], {
+        EXCLUDE_HOST_RE: constRegex(defaultsSource, 'EXCLUDE_HOST_RE'),
+        normalizeDomainToken: defaultsValues().normalizeDomainToken,
+        currentIsWeb: true, currentHost: host, siteUiRevision: 1,
+        settingsRevision, state, popupStorageWriteInProgress: false,
+        setPopupStorageBusy() {}, DEFAULTS: { excludeDomains: '' },
+        chrome: { storage: { sync: {
+          get: async () => ({ excludeDomains: state.excludeDomains }),
+          set: async value => { written = value; }
+        } } },
+        markSettingsRevision(key) { settingsRevision[key] = (settingsRevision[key] || 0) + 1; },
+        loadSiteUI() {}, showNudge() {}
+      });
+    await harness.fn();
+    return written.excludeDomains;
+  };
+
+  // Separator-only storage must not produce an empty first entry.
+  assert.equal(await run(',,', 'example.com'), 'example.com');
+  // A leading separator is dropped, interior entries keep their order.
+  assert.equal(await run(' , other.example,', 'new.example'), 'other.example\nnew.example');
+});
+
+test('build script avoids GNU-only timestamp and hashing tools', () => {
+  const buildScript = fs.readFileSync(path.join(ROOT, 'build.sh'), 'utf8');
+  assert.doesNotMatch(buildScript, /\btouch\s+-[a-zA-Z]*\s+-d\b/,
+    'touch -d @EPOCH is GNU-only and fails on BSD/macOS; use os.utime instead');
+  assert.doesNotMatch(buildScript, /^[^#\n]*\bsha256sum\b/m,
+    'sha256sum is absent on macOS/BSD; hash with hashlib instead');
+  assert.match(buildScript, /os\.utime\(/, 'mtimes are set with os.utime');
+  assert.match(buildScript, /hashlib\.sha256/, 'the checksum is computed with hashlib');
+});
