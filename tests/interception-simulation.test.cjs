@@ -41,6 +41,25 @@ test('shared defaults are declared once and loaded before classic consumers', ()
   assert.doesNotMatch(content, /const DEFAULTS = \{/);
 });
 
+
+test('shared settings comparisons reuse the immutable default key list', () => {
+  const shared = defaultsValues();
+  assert.ok(Object.isFrozen(shared.DEFAULT_KEYS), 'the cached settings shape cannot drift');
+  assert.deepEqual(Array.from(shared.DEFAULT_KEYS), Object.keys(shared.DEFAULTS));
+  assert.match(defaultsSource, /DEFAULT_KEYS\.every\(k => a\[k\] === b\[k\]\)/);
+  assert.doesNotMatch(defaultsSource, /Object\.keys\(DEFAULTS\)\.every/,
+    'settings comparisons do not allocate a new key array');
+
+  const first = { ...shared.DEFAULTS };
+  const same = { ...shared.DEFAULTS };
+  assert.equal(shared.sameOpts(first, same), true);
+  for (const key of shared.DEFAULT_KEYS) {
+    const changed = { ...same, [key]: typeof same[key] === 'boolean' ? !same[key] : `${same[key]}-changed` };
+    assert.equal(shared.sameOpts(first, changed), false, `${key} participates in equality`);
+  }
+  assert.equal(shared.sameOpts(null, same), false);
+});
+
 test('build script permission and README invocation support source archives', () => {
   const buildScript = path.join(ROOT, 'build.sh');
   const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
@@ -382,7 +401,7 @@ test('options save waits for a successful initial load before writing settings',
     saveInProgress: false, resetInProgress: false,
     DEFAULTS: defaults,
     parseCustomWidth: value => /^\d+$/.test(value) ? Number(value) : null,
-    isValidProxyBase: () => true,
+    usableProxyBase: () => "https://proxy.example/convert",
     readQuality: () => 45, readWidth: () => 1024,
     editRevision: { proxyBase: 0, excludeDomains: 0, quality: 0, width: 0 },
     settingsRevision: Object.create(null), latestSyncSettings: { ...defaults },
@@ -447,7 +466,7 @@ test('options save samples cross-page-updated controls after its async baseline 
     resetInProgress: false,
     initialLoadPromise: Promise.resolve(true),
     parseCustomWidth: value => /^\d+$/.test(value) ? Number(value) : null,
-    isValidProxyBase: () => true,
+    usableProxyBase: () => "https://proxy.example/convert",
     readQuality: () => defaults.quality,
     readWidth: () => defaults.maxWidth,
     reloadCurrentPage: async () => {},
@@ -505,7 +524,7 @@ test('options save preserves edits made while the storage write is pending', asy
     resetInProgress: false,
     initialLoadPromise: Promise.resolve(true),
     parseCustomWidth: value => /^\d+$/.test(value) ? Number(value) : null,
-    isValidProxyBase: () => true,
+    usableProxyBase: () => "https://proxy.example/convert",
     readQuality: () => 45,
     readWidth: () => defaults.maxWidth,
     reloadCurrentPage: async () => {},
@@ -590,7 +609,7 @@ test('options save keeps newer cross-page values received while its write is pen
     resetInProgress: false,
     initialLoadPromise: Promise.resolve(true),
     parseCustomWidth: value => /^\d+$/.test(value) ? Number(value) : null,
-    isValidProxyBase: () => true,
+    usableProxyBase: () => "https://proxy.example/convert",
     readQuality: () => 45,
     readWidth: () => defaults.maxWidth,
     editRevision,
@@ -665,7 +684,7 @@ test('options save reloads the page when a newer cross-page value wins the pendi
     saveInProgress: false, resetInProgress: false,
     initialLoadPromise: Promise.resolve(true),
     parseCustomWidth: value => /^\d+$/.test(value) ? Number(value) : null,
-    isValidProxyBase: () => true,
+    usableProxyBase: () => "https://proxy.example/convert",
     readQuality: () => current.quality, readWidth: () => current.maxWidth,
     editRevision: { proxyBase: 0, excludeDomains: 0, quality: 0, width: 0 },
     dirty,
@@ -730,7 +749,7 @@ test('options save serializes submissions and reports storage write failures', a
     } } },
     DEFAULTS: defaults,
     parseCustomWidth: value => /^\d+$/.test(value) ? Number(value) : null,
-    isValidProxyBase: () => true,
+    usableProxyBase: () => "https://proxy.example/convert",
     readQuality: () => defaults.quality,
     readWidth: () => defaults.maxWidth,
     reloadCurrentPage: async () => {},
@@ -808,7 +827,7 @@ test('options proxy test remains locked while Reset defaults is active', async (
   const button = { textContent: 'Test', disabled: false };
   const harness = functionFrom(optionsSource, 'testProxy', {
     proxyBaseEl: { value: 'https://proxy.example/convert' },
-    isValidProxyBase: () => true,
+    usableProxyBase: () => "https://proxy.example/convert",
     testProxyBtn: button,
     testProxyInProgress: false,
     resetInProgress: false,
@@ -1897,7 +1916,6 @@ function functionFrom(source, name, globals = {}) {
 function createDomHarness() {
   const observers = [];
   const documentListeners = new Map();
-  const windowListeners = new Map();
   const timerCallbacks = new Map();
   const cancelledTimers = new Set();
   let nextTimerId = 0;
@@ -2020,12 +2038,7 @@ function createDomHarness() {
     },
     querySelectorAll() { return []; }
   };
-  const window = {
-    addEventListener(type, fn) {
-      if (!windowListeners.has(type)) windowListeners.set(type, []);
-      windowListeners.get(type).push(fn);
-    }
-  };
+  const window = { addEventListener() {} };
   const context = {
     document, window, location: { hostname: 'page.example' },
     Element, HTMLImageElement, HTMLSourceElement, HTMLLinkElement, MutationObserver,
@@ -3921,9 +3934,15 @@ test('proxy bases cannot predefine the reserved url query parameter', () => {
 
   const optionsSandbox = { URL };
   vm.createContext(optionsSandbox);
-  vm.runInContext(`${extractFunction(fs.readFileSync(path.join(ROOT, 'options.js'), 'utf8'), 'isValidProxyBase')}\nthis.validate = isValidProxyBase;`, optionsSandbox);
-  assert.equal(optionsSandbox.validate('https://proxy.example/convert?token=abc'), true);
-  assert.equal(optionsSandbox.validate('https://proxy.example/convert?url=stale'), false);
+  vm.runInContext(`${extractFunction(defaultsSource, 'usableProxyBase')}\nthis.validate = usableProxyBase;`, optionsSandbox);
+  assert.equal(optionsSandbox.validate('https://proxy.example/convert?token=abc'), 'https://proxy.example/convert?token=abc');
+  assert.equal(optionsSandbox.validate('https://proxy.example/convert?url=stale'), '');
+  assert.match(optionsSource, /usableProxyBase\(proxyBase\)/,
+    'Save uses the shared validator instead of defining a second URL policy');
+  assert.match(optionsSource, /const url = usableProxyBase\(proxyBaseEl\.value\)/,
+    'the proxy test uses the same shared validation and normalization');
+  assert.doesNotMatch(optionsSource, /function isValidProxyBase\(/,
+    'the page no longer carries a redundant local proxy validator');
 });
 
 test('service worker only derives a proxy origin from http(s) proxy URLs', () => {
